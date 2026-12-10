@@ -48,7 +48,7 @@
       <div class="cover-copy">
         <h1>{{ audit.client }}</h1>
         <div class="cover-type">Your Website &amp; Digital Marketing Audit</div>
-        <p class="cover-prepared">Prepared exclusively by AuditPulse</p>
+        <p class="cover-prepared">Prepared exclusively by AuditPulse{% if version_label %} &middot; {{ version_label }}{% endif %}</p>
         <p class="cover-risk"><strong>{{ findings|length }}</strong> priority<br>actions to address.</p>
         <p class="cover-message">A clear plan for confident digital growth.</p>
         <div class="cover-chip">Explore the improvement plan &rarr;</div>
@@ -56,12 +56,12 @@
       <aside class="browser-card" aria-label="Client website preview"><div class="browser-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div><div class="browser-site"><span class="site-name">{{ audit.client }}</span><span class="site-nav">AuditPulse Review</span><div class="site-hero">Built for<br>better growth</div><div class="site-sub">Client digital experience review</div><span class="site-button">Explore opportunities</span></div></aside>
     </header>
 
-    <p class="intro">This approved report brings together the evidence, assessments and recommendations captured for {{ audit.client }}. It is designed to help the team prioritise the actions with the clearest potential impact.</p>
+    <p class="intro">This report brings together the evidence, assessments and recommendations captured for {{ audit.client }}. It is designed to help the team prioritise the actions with the clearest potential impact.</p>
 
     <h2>Critical Issues Affecting Your Business Growth</h2>
     {% for finding in headline_findings %}
       <section class="finding"><h3><span class="red">{{ finding.get_priority_display }}</span> {{ finding.title }}</h3><p>{{ finding.why_it_matters|default:finding.problem|default:"Evidence and recommendations are available for this finding."|truncatechars:260 }}</p><span class="finding-label">View finding &dtrif;</span></section>
-    {% empty %}<section class="finding"><h3>No critical findings recorded</h3><p class="empty">This approved audit has no findings yet.</p></section>{% endfor %}
+    {% empty %}<section class="finding"><h3>No critical findings recorded</h3><p class="empty">This audit has no findings yet.</p></section>{% endfor %}
 
     <h2>Current Performance vs. 90-Day Targets</h2>
     <div class="metric-grid">{% for metric in metric_cards %}<section class="metric-card"><p class="metric-title">{{ metric.name }}</p><div class="metric-value">{{ metric.value }}</div><p class="metric-target">{{ metric.target }}</p><span class="metric-detail">View details &dtrif;</span></section>{% endfor %}</div>
@@ -75,7 +75,7 @@
     <section class="roadmap"><ol>{% for item in roadmap_items %}<li><strong>{% if item.phase %}{{ item.phase }}: {% endif %}{{ item.title|default:"Roadmap action" }}.</strong>{% if item.description %} <span>{{ item.description }}</span>{% endif %}{% if item.owner %}<span> Owner: {{ item.owner }}.</span>{% endif %}</li>{% empty %}<li class="empty">No roadmap actions have been defined for this audit.</li>{% endfor %}</ol></section>
 
     <section class="cta"><h2>Find Out Which Issue Deserves Your Attention First</h2><p>Review these findings with your audit team, validate their business impact and prioritise the actions that best support {{ audit.client }}'s next growth milestone.</p><div class="cta-action">{{ audit.goal|default:"Discuss the audit findings and agree the next action plan." }}</div></section>
-    <p class="foot">Approved {{ approved_at|date:"d M Y" }} &middot; Prepared by {{ owner_name }} &middot; Reviewed by {{ reviewer_name }}. This report reflects the approved AuditPulse record for {{ audit.client }}.</p>
+    <p class="foot">{% if version_label %}Version {{ version_label }} &middot; {% endif %}Prepared {{ report_date|date:"d M Y" }} by {{ owner_name }}{% if reporting_manager %} &middot; Reporting manager: {{ reporting_manager }}{% endif %}. This report reflects the AuditPulse record for {{ audit.client }}{% if version_label %} as saved in {{ version_label }}{% endif %}.</p>
   </main>
 </body>
 </html>

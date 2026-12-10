@@ -6,7 +6,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
-from .models import Audit, AuditModule, Evidence, Finding
+from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 
 
 class AuditWorkflowTests(APITestCase):
@@ -281,8 +281,6 @@ class AuditWorkflowTests(APITestCase):
         self.sign_in()
         denied = self.client.post(f"/api/audits/{audit.id}/approve/", {}, format="json")
         self.assertEqual(denied.status_code, 403)
-        not_approved = self.client.post(f"/api/audits/{audit.id}/share/", {}, format="json")
-        self.assertEqual(not_approved.status_code, 400)
 
         reviewer = get_user_model().objects.create_superuser(
             username="reviewer", email="reviewer@example.com", password="Reviewer-Test-Password-27!",
@@ -326,28 +324,31 @@ class AuditWorkflowTests(APITestCase):
         self.assertEqual(revoked.status_code, 204)
         self.assertEqual(self.client.get(f"/api/shared-audits/{token}/").status_code, 404)
 
-    def test_audit_content_is_locked_while_in_review_and_after_approval(self):
+    def test_audits_stay_editable_in_every_status(self):
+        """The approval workflow is switched off, so no status locks an audit."""
         audit = Audit.objects.create(
-            client="Locked client", owner=self.owner, status=Audit.Status.IN_REVIEW,
+            client="Editable client", owner=self.owner, status=Audit.Status.IN_REVIEW,
         )
         module = AuditModule.objects.create(
             audit=audit, key="seo", title="SEO & discoverability", category="OWNED CHANNELS",
         )
         self.sign_in()
         audit_update = self.client.patch(
-            f"/api/audits/{audit.id}/", {"goal": "Change while under review."}, format="json",
+            f"/api/audits/{audit.id}/", {"goal": "Updated after manager feedback."}, format="json",
         )
-        self.assertEqual(audit_update.status_code, 400)
+        self.assertEqual(audit_update.status_code, 200)
         module_update = self.client.patch(
-            f"/api/modules/{module.id}/", {"evidence_note": "Change while under review."}, format="json",
+            f"/api/modules/{module.id}/", {"assessment_score": 64, "assessment_notes": "Saved first time."}, format="json",
         )
-        self.assertEqual(module_update.status_code, 400)
+        self.assertEqual(module_update.status_code, 200)
+        module.refresh_from_db()
+        self.assertEqual(module.assessment_score, 64)
         evidence_create = self.client.post(
             "/api/evidence/",
-            {"audit": audit.id, "module": module.id, "label": "New evidence", "notes": "Not allowed yet."},
+            {"audit": audit.id, "module": module.id, "label": "Crawl export", "notes": "Allowed now."},
             format="json",
         )
-        self.assertEqual(evidence_create.status_code, 400)
+        self.assertEqual(evidence_create.status_code, 201)
 
         audit.status = Audit.Status.APPROVED
         audit.save(update_fields=["status"])
@@ -357,13 +358,49 @@ class AuditWorkflowTests(APITestCase):
                 "audit": audit.id,
                 "module": module.id,
                 "title": "New finding",
+                "problem": "Problem",
+                "why_it_matters": "Why it matters",
                 "evidence": "Evidence",
                 "impact": "Impact",
                 "recommendation": "Recommendation",
+                "strategic_opportunity": "Opportunity",
             },
             format="json",
         )
-        self.assertEqual(finding_create.status_code, 400)
+        self.assertEqual(finding_create.status_code, 201)
+
+    def test_audit_type_modules_do_not_require_the_old_core_modules(self):
+        self.sign_in()
+        response = self.client.post(
+            "/api/audits/",
+            {"client": "Paid client", "type": "Paid media audit", "selected_modules": ["paid", "measurement"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["module_keys"], ["paid", "measurement"])
+        self.assertIn("created_at", response.data)
+        self.assertIn("updated_at", response.data)
+        self.assertEqual(response.data["version_label"], "")
+
+    def test_assessment_score_and_notes_survive_reload(self):
+        audit = Audit.objects.create(client="Persistence client", owner=self.owner)
+        module = AuditModule.objects.create(
+            audit=audit, key="content", title="Content & brand", category="OWNED CHANNELS",
+        )
+        Evidence.objects.create(audit=audit, module=module, label="Content inventory", notes="Reviewed.", added_by=self.owner)
+        self.sign_in()
+        saved = self.client.patch(
+            f"/api/modules/{module.id}/",
+            {"assessment_score": 71, "assessment_notes": "Strong tone.", "benchmark_notes": "Ahead of peers.", "status": "complete"},
+            format="json",
+        )
+        self.assertEqual(saved.status_code, 200)
+        reloaded = self.client.get(f"/api/modules/?audit={audit.id}")
+        record = reloaded.data[0] if isinstance(reloaded.data, list) else reloaded.data["results"][0]
+        self.assertEqual(record["assessment_score"], 71)
+        self.assertEqual(record["assessment_notes"], "Strong tone.")
+        self.assertEqual(record["benchmark_notes"], "Ahead of peers.")
+        self.assertEqual(record["status"], "complete")
 
     def test_findings_are_scoped_and_include_client_ready_fields(self):
         self.sign_in()
@@ -479,13 +516,13 @@ class AuditWorkflowTests(APITestCase):
             self.assertFalse(Evidence.objects.filter(pk=evidence.data["id"]).exists())
             self.assertFalse(os.path.exists(attachment_path))
 
-    def test_audit_delete_is_blocked_during_review_and_after_approval(self):
+    def test_audit_can_be_deleted_in_any_status(self):
         self.sign_in()
         for audit_status in (Audit.Status.IN_REVIEW, Audit.Status.APPROVED):
-            audit = Audit.objects.create(client=f"Protected {audit_status}", owner=self.owner, status=audit_status)
+            audit = Audit.objects.create(client=f"Old {audit_status}", owner=self.owner, status=audit_status)
             response = self.client.delete(f"/api/audits/{audit.id}/")
-            self.assertEqual(response.status_code, 400)
-            self.assertTrue(Audit.objects.filter(pk=audit.id).exists())
+            self.assertEqual(response.status_code, 204)
+            self.assertFalse(Audit.objects.filter(pk=audit.id).exists())
 
     def test_evidence_file_upload_is_private_and_downloadable_by_owner(self):
         audit = Audit.objects.create(client="File evidence client", owner=self.owner)
@@ -538,28 +575,98 @@ class AuditWorkflowTests(APITestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-    def test_only_approved_audits_can_download_pdf_report(self):
-        audit = Audit.objects.create(client="Quarterly report client", owner=self.owner)
+    def make_reportable_audit(self):
+        audit = Audit.objects.create(
+            client="Quarterly report client", owner=self.owner,
+            team_assignments={"creator_name": "Ariana James", "reporting_manager": "Sam Manager"},
+        )
         module = AuditModule.objects.create(
             audit=audit, key="seo", title="SEO & discoverability", category="OWNED CHANNELS",
-            status=AuditModule.Status.COMPLETE,
+            status=AuditModule.Status.COMPLETE, assessment_score=58,
         )
-        Finding.objects.create(
-            audit=audit,
-            module=module,
-            title="Improve organic conversion",
-            evidence="High-intent visits are not converting.",
-            impact="Qualified leads are lost.",
-            recommendation="Test a clearer enquiry journey.",
-            priority=Finding.Priority.HIGH,
-        )
-        self.sign_in()
-        blocked = self.client.get(f"/api/audits/{audit.id}/report/")
-        self.assertEqual(blocked.status_code, 400)
+        for title, priority in (("Low item", "low"), ("Critical item", "critical"), ("Medium item", "medium"), ("High item", "high")):
+            Finding.objects.create(
+                audit=audit, module=module, title=title, evidence="Evidence.", impact="Impact.",
+                recommendation="Recommendation.", priority=priority,
+            )
+        return audit
 
-        audit.status = Audit.Status.APPROVED
-        audit.save(update_fields=["status"])
+    def test_pdf_report_downloads_without_approval(self):
+        audit = self.make_reportable_audit()
+        self.sign_in()
         report = self.client.get(f"/api/audits/{audit.id}/report/")
         self.assertEqual(report.status_code, 200)
         self.assertEqual(report["Content-Type"], "application/pdf")
         self.assertTrue(b"".join(report.streaming_content).startswith(b"%PDF-"))
+
+    def test_report_findings_are_ordered_by_priority(self):
+        from .views import render_report_pdf, snapshot_audit
+        import audits.views as views
+
+        audit = self.make_reportable_audit()
+        captured = {}
+        original = views.render_to_string
+
+        def capture(template, context):
+            captured.update(context)
+            return original(template, context)
+
+        views.render_to_string = capture
+        try:
+            render_report_pdf(snapshot_audit(audit))
+        finally:
+            views.render_to_string = original
+        self.assertEqual([finding.title for finding in captured["findings"]], ["Critical item", "High item", "Medium item", "Low item"])
+        self.assertEqual(captured["reporting_manager"], "Sam Manager")
+        self.assertEqual(captured["owner_name"], "Ariana James")
+
+    def test_versions_are_numbered_frozen_and_downloadable(self):
+        audit = self.make_reportable_audit()
+        self.sign_in()
+        first = self.client.post(f"/api/audits/{audit.id}/versions/", {"note": "Initial completed audit"}, format="json")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(first.data["label"], "V1.0")
+        minor = self.client.post(f"/api/audits/{audit.id}/versions/", {"kind": "minor", "note": "Manager feedback"}, format="json")
+        self.assertEqual(minor.data["label"], "V1.1")
+        major = self.client.post(f"/api/audits/{audit.id}/versions/", {"kind": "major"}, format="json")
+        self.assertEqual(major.data["label"], "V2.0")
+        after_major = self.client.post(f"/api/audits/{audit.id}/versions/", {"kind": "minor"}, format="json")
+        self.assertEqual(after_major.data["label"], "V2.1")
+        bad_kind = self.client.post(f"/api/audits/{audit.id}/versions/", {"kind": "huge"}, format="json")
+        self.assertEqual(bad_kind.status_code, 400)
+
+        history = self.client.get(f"/api/audits/{audit.id}/versions/")
+        self.assertEqual([item["label"] for item in history.data], ["V2.1", "V2.0", "V1.1", "V1.0"])
+        self.assertEqual(history.data[-1]["note"], "Initial completed audit")
+        self.assertEqual(history.data[-1]["reporting_manager"], "Sam Manager")
+        detail = self.client.get(f"/api/audits/{audit.id}/")
+        self.assertEqual(detail.data["version_label"], "V2.1")
+
+        # Editing the audit later must not change an earlier version.
+        self.client.patch(f"/api/audits/{audit.id}/", {"client": "Renamed client"}, format="json")
+        v1 = AuditVersion.objects.get(audit=audit, major=1, minor=0)
+        self.assertEqual(v1.snapshot["client"], "Quarterly report client")
+        self.assertEqual(len(v1.snapshot["findings"]), 4)
+
+        report = self.client.get(f"/api/audits/{audit.id}/versions/{v1.id}/report/")
+        self.assertEqual(report.status_code, 200)
+        self.assertEqual(report["Content-Type"], "application/pdf")
+        self.assertIn("v1-0", report["Content-Disposition"])
+        self.assertTrue(b"".join(report.streaming_content).startswith(b"%PDF-"))
+        missing = self.client.get(f"/api/audits/{audit.id}/versions/999999/report/")
+        self.assertEqual(missing.status_code, 404)
+
+    def test_other_users_cannot_see_or_create_versions(self):
+        audit = self.make_reportable_audit()
+        self.client.force_authenticate(user=self.other_user)
+        self.assertEqual(self.client.get(f"/api/audits/{audit.id}/versions/").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/audits/{audit.id}/versions/", {}, format="json").status_code, 404)
+
+    def test_share_link_works_without_approval_and_sorts_findings(self):
+        audit = self.make_reportable_audit()
+        self.sign_in()
+        shared = self.client.post(f"/api/audits/{audit.id}/share/", {}, format="json")
+        self.assertEqual(shared.status_code, 200)
+        public_view = self.client.get(f"/api/shared-audits/{shared.data['token']}/")
+        self.assertEqual(public_view.status_code, 200)
+        self.assertEqual([item["priority"] for item in public_view.data["findings"]], ["critical", "high", "medium", "low"])

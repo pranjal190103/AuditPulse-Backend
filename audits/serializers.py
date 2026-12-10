@@ -9,7 +9,15 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .catalog import ENGAGEMENT_PACKAGES, MODULE_CATALOG
-from .models import ALLOWED_EVIDENCE_EXTENSIONS, Audit, AuditModule, Evidence, Finding
+from .models import ALLOWED_EVIDENCE_EXTENSIONS, Audit, AuditModule, AuditVersion, Evidence, Finding
+
+
+FINDING_PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def sort_findings_by_priority(findings):
+    """Critical -> High -> Medium -> Low; oldest first within the same priority."""
+    return sorted(findings, key=lambda finding: (FINDING_PRIORITY_ORDER.get(finding.priority, 2), finding.created_at))
 
 
 class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -202,6 +210,9 @@ class AuditSerializer(serializers.ModelSerializer):
     shared = serializers.SerializerMethodField()
     shared_at = serializers.DateTimeField(format="%b %d, %Y, %I:%M %p", read_only=True)
     approved_by_name = serializers.SerializerMethodField()
+    created_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.DateTimeField(read_only=True)
+    version_label = serializers.SerializerMethodField()
     selected_modules = serializers.ListField(
         child=serializers.CharField(max_length=40), write_only=True, required=False,
     )
@@ -221,11 +232,13 @@ class AuditSerializer(serializers.ModelSerializer):
             "approved_at", "approved_by_name",
             "progress", "modules", "initials", "color", "selected_modules", "module_keys",
             "review_feedback", "shared", "shared_at",
+            "created_at", "updated_at", "version_label",
         ]
         read_only_fields = [
             "id", "status", "owner", "date", "progress", "modules", "initials", "color",
             "module_keys", "review_feedback", "shared", "shared_at",
             "approved_at", "approved_by_name",
+            "created_at", "updated_at", "version_label",
         ]
 
     def get_status(self, obj):
@@ -263,6 +276,10 @@ class AuditSerializer(serializers.ModelSerializer):
             return ""
         return obj.approved_by.get_full_name() or obj.approved_by.email or obj.approved_by.get_username()
 
+    def get_version_label(self, obj):
+        latest = obj.versions.order_by("-major", "-minor").first()
+        return latest.label if latest else ""
+
     def validate_client(self, value):
         value = value.strip()
         if not value:
@@ -284,9 +301,8 @@ class AuditSerializer(serializers.ModelSerializer):
         unknown = set(value) - MODULE_CATALOG.keys()
         if unknown:
             raise serializers.ValidationError(f"Unknown module key(s): {', '.join(sorted(unknown))}.")
-        for key, (_, required, _) in MODULE_CATALOG.items():
-            if required and key not in value:
-                raise serializers.ValidationError("All required audit modules must be included.")
+        # Modules now follow the audit type (SEO, Paid Media, Social, Complete),
+        # so no module is forced into every audit.
         return list(dict.fromkeys(value))
 
     def validate_team_assignments(self, value):
@@ -377,7 +393,10 @@ class SharedFindingSerializer(serializers.ModelSerializer):
 
 class SharedAuditSerializer(serializers.ModelSerializer):
     type = serializers.CharField(source="audit_type", read_only=True)
-    findings = SharedFindingSerializer(many=True, read_only=True)
+    findings = serializers.SerializerMethodField()
+
+    def get_findings(self, obj):
+        return SharedFindingSerializer(sort_findings_by_priority(obj.findings.all()), many=True).data
 
     class Meta:
         model = Audit
@@ -385,3 +404,27 @@ class SharedAuditSerializer(serializers.ModelSerializer):
             "client", "type", "goal", "website_url", "industry", "audit_category",
             "roadmap_data", "findings",
         ]
+
+
+class AuditVersionSerializer(serializers.ModelSerializer):
+    label = serializers.CharField(read_only=True)
+    created_by_name = serializers.SerializerMethodField()
+    client = serializers.SerializerMethodField()
+    reporting_manager = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AuditVersion
+        fields = ["id", "label", "major", "minor", "note", "client", "reporting_manager", "created_by_name", "created_at"]
+        read_only_fields = fields
+
+    def get_created_by_name(self, obj):
+        if obj.created_by is None:
+            return ""
+        return obj.created_by.get_full_name() or obj.created_by.email or obj.created_by.get_username()
+
+    def get_client(self, obj):
+        return obj.snapshot.get("client", "")
+
+    def get_reporting_manager(self, obj):
+        return (obj.snapshot.get("team_assignments") or {}).get("reporting_manager", "")
+

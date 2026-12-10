@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Audit, AuditModule, Evidence, Finding
+from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 
 
 class AuditModuleInline(admin.TabularInline):
@@ -28,3 +28,10 @@ class FindingAdmin(admin.ModelAdmin):
     list_display = ("title", "audit", "priority", "status", "owner_name")
     list_filter = ("priority", "status")
     search_fields = ("title", "audit__client", "recommendation")
+
+
+@admin.register(AuditVersion)
+class AuditVersionAdmin(admin.ModelAdmin):
+    list_display = ("audit", "label", "note", "created_by", "created_at")
+    search_fields = ("audit__client", "note")
+    readonly_fields = ("audit", "major", "minor", "snapshot", "created_by", "created_at")

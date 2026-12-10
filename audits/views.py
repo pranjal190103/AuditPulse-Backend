@@ -2,6 +2,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 import subprocess
 import tempfile
 from xml.sax.saxutils import escape
@@ -41,10 +42,11 @@ from reportlab.platypus import (
 )
 
 from .catalog import ENGAGEMENT_PACKAGES
-from .models import Audit, AuditModule, Evidence, Finding
+from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 from .serializers import (
     AuditModuleSerializer,
     AuditSerializer,
+    AuditVersionSerializer,
     EmailTokenObtainPairSerializer,
     EvidenceSerializer,
     FindingSerializer,
@@ -161,7 +163,10 @@ class OwnedAuditQuerysetMixin:
 
 
 def audit_accepts_edits(audit):
-    return audit.status in {Audit.Status.IN_PROGRESS, Audit.Status.NEEDS_CHANGES}
+    # The review/approval workflow is switched off for this version of AuditPulse:
+    # users create, update, save and download audits on their own, so every audit
+    # stays editable. (Kept as a function so it can be re-enabled in one place.)
+    return True
 
 
 class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
@@ -188,8 +193,6 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         serializer.save()
 
     def perform_destroy(self, instance):
-        if instance.status in {Audit.Status.IN_REVIEW, Audit.Status.APPROVED}:
-            raise ValidationError({"detail": "Audits in review or approved cannot be deleted. Return an audit for changes before deleting it."})
         attachments = [
             (evidence.attachment.storage, evidence.attachment.name)
             for evidence in instance.evidence.exclude(attachment="")
@@ -282,8 +285,6 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def close_deal(self, request, pk=None):
         audit = self.get_object()
-        if audit.status != Audit.Status.APPROVED:
-            return Response({"detail": "The audit must be approved before closing a follow-up engagement."}, status=status.HTTP_400_BAD_REQUEST)
         commercial_data = audit.commercial_data or {}
         package = ENGAGEMENT_PACKAGES.get(commercial_data.get("package_id"))
         if package is None:
@@ -297,12 +298,47 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"])
     def report(self, request, pk=None):
         audit = self.get_object()
-        if audit.status != Audit.Status.APPROVED:
-            return Response(
-                {"detail": "The audit report is available after quality approval."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
         return build_audit_report(audit)
+
+    @action(detail=True, methods=["get", "post"])
+    def versions(self, request, pk=None):
+        """GET: version history (newest first). POST {"kind": "minor"|"major", "note": ""}: save a new version."""
+        audit = self.get_object()
+        if request.method == "GET":
+            versions = audit.versions.select_related("created_by").all()
+            return Response(AuditVersionSerializer(versions, many=True).data)
+        kind = request.data.get("kind", "minor")
+        if kind not in {"minor", "major"}:
+            return Response({"kind": "Choose either a minor or a major version."}, status=status.HTTP_400_BAD_REQUEST)
+        note = str(request.data.get("note", "") or "").strip()
+        if len(note) > 500:
+            return Response({"note": "Version notes must be 500 characters or fewer."}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            locked = Audit.objects.select_for_update().get(pk=audit.pk)
+            latest = locked.versions.order_by("-major", "-minor").first()
+            if latest is None:
+                major, minor = 1, 0
+            elif kind == "major":
+                major, minor = latest.major + 1, 0
+            else:
+                major, minor = latest.major, latest.minor + 1
+            version = AuditVersion.objects.create(
+                audit=locked,
+                major=major,
+                minor=minor,
+                note=note,
+                snapshot=snapshot_audit(locked),
+                created_by=request.user,
+            )
+        return Response(AuditVersionSerializer(version).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get"], url_path=r"versions/(?P<version_id>[0-9]+)/report")
+    def version_report(self, request, pk=None, version_id=None):
+        audit = self.get_object()
+        version = audit.versions.filter(pk=version_id).first()
+        if version is None:
+            return Response({"detail": "This audit version does not exist."}, status=status.HTTP_404_NOT_FOUND)
+        return render_report_pdf(version.snapshot, version_label=version.label, report_date=version.created_at)
 
     @action(detail=True, methods=["post"])
     def request_changes(self, request, pk=None):
@@ -325,8 +361,6 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def share(self, request, pk=None):
         audit = self.get_object()
-        if audit.status != Audit.Status.APPROVED:
-            return Response({"detail": "Approve the audit before creating a client share link."}, status=status.HTTP_400_BAD_REQUEST)
         if audit.share_token is None:
             audit.share_token = uuid4()
             audit.shared_at = timezone.now()
@@ -334,7 +368,7 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         return Response({
             "token": audit.share_token,
             "shared_at": audit.shared_at,
-            "message": "The approved audit is ready for secure client sharing.",
+            "message": "The audit is ready for secure client sharing.",
         })
 
     @action(detail=True, methods=["post"])
@@ -434,39 +468,109 @@ class FindingViewSet(AuditScopedViewSetMixin, viewsets.ModelViewSet):
 @api_view(["GET"])
 @permission_classes([permissions.AllowAny])
 def shared_audit(request, token):
-    audit = Audit.objects.filter(
-        share_token=token,
-        status=Audit.Status.APPROVED,
-    ).prefetch_related("findings__module").first()
+    audit = Audit.objects.filter(share_token=token).prefetch_related("findings__module").first()
     if audit is None:
         return Response({"detail": "This client audit link is invalid or no longer active."}, status=status.HTTP_404_NOT_FOUND)
     return Response(SharedAuditSerializer(audit).data)
 
 
-def build_html_audit_report(audit):
-    """Render the approved audit as a print-first HTML document.
+PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+PRIORITY_LABELS = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
 
-    The template follows the client report reference design while keeping every
-    value scoped to the audit passed by the approved-report endpoint.
-    """
-    modules = list(audit.modules.all())
-    scored_modules = [module for module in modules if module.assessment_score is not None]
-    evidence_items = [item for module in modules for item in module.evidence.all()]
-    priority_order = {
-        Finding.Priority.CRITICAL: 0,
-        Finding.Priority.HIGH: 1,
-        Finding.Priority.MEDIUM: 2,
-        Finding.Priority.LOW: 3,
+
+def display_name(user):
+    if user is None:
+        return ""
+    return user.get_full_name() or user.email or user.get_username()
+
+
+def snapshot_audit(audit):
+    """Freeze everything the report needs, so a saved version never changes later."""
+    modules = list(audit.modules.prefetch_related("evidence").all())
+    findings = list(audit.findings.select_related("module").all())
+    return {
+        "client": audit.client,
+        "audit_type": audit.audit_type,
+        "goal": audit.goal,
+        "contact_email": audit.contact_email,
+        "website_url": audit.website_url,
+        "industry": audit.industry,
+        "audit_category": audit.audit_category,
+        "team_assignments": audit.team_assignments or {},
+        "client_assets": audit.client_assets or [],
+        "roadmap_data": audit.roadmap_data or {},
+        "delivery_data": audit.delivery_data or {},
+        "commercial_data": audit.commercial_data or {},
+        "owner_name": display_name(audit.owner),
+        "created_at": audit.created_at.isoformat() if audit.created_at else None,
+        "updated_at": audit.updated_at.isoformat() if audit.updated_at else None,
+        "modules": [
+            {
+                "key": module.key,
+                "title": module.title,
+                "category": module.category,
+                "status": module.status,
+                "assessment_score": module.assessment_score,
+                "assessment_notes": module.assessment_notes,
+                "benchmark_notes": module.benchmark_notes,
+                "evidence": [
+                    {
+                        "label": item.label,
+                        "source_url": item.source_url,
+                        "notes": item.notes,
+                        "attachment_name": os.path.basename(item.attachment.name) if item.attachment else "",
+                    }
+                    for item in module.evidence.all()
+                ],
+            }
+            for module in modules
+        ],
+        "findings": [
+            {
+                "module_key": finding.module.key,
+                "module_title": finding.module.title,
+                "title": finding.title,
+                "problem": finding.problem,
+                "why_it_matters": finding.why_it_matters,
+                "evidence": finding.evidence,
+                "impact": finding.impact,
+                "recommendation": finding.recommendation,
+                "strategic_opportunity": finding.strategic_opportunity,
+                "priority": finding.priority,
+                "status": finding.status,
+                "owner_name": finding.owner_name,
+                "due_date": finding.due_date.isoformat() if finding.due_date else None,
+                "created_at": finding.created_at.isoformat() if finding.created_at else "",
+            }
+            for finding in findings
+        ],
     }
+
+
+class ReportFinding(SimpleNamespace):
+    def get_priority_display(self):
+        return PRIORITY_LABELS.get(self.priority, str(self.priority).title())
+
+
+def render_report_pdf(snapshot, version_label="", report_date=None):
+    """Render a report from a snapshot (the live audit or a saved version).
+
+    Only the audit's own modules are included (so an SEO audit shows SEO modules
+    only) and findings are ordered Critical -> High -> Medium -> Low.
+    """
+    client = snapshot.get("client") or "Client"
+    modules = snapshot.get("modules", [])
+    scored_modules = [module for module in modules if module.get("assessment_score") is not None]
+    evidence_total = sum(len(module.get("evidence", [])) for module in modules)
     findings = sorted(
-        audit.findings.select_related("module").all(),
-        key=lambda finding: (priority_order[finding.priority], finding.created_at),
+        (ReportFinding(**finding) for finding in snapshot.get("findings", [])),
+        key=lambda finding: (PRIORITY_ORDER.get(finding.priority, 2), finding.created_at or ""),
     )
     average_score = (
-        round(sum(module.assessment_score for module in scored_modules) / len(scored_modules))
+        round(sum(module["assessment_score"] for module in scored_modules) / len(scored_modules))
         if scored_modules else None
     )
-    roadmap = audit.roadmap_data or {}
+    roadmap = snapshot.get("roadmap_data") or {}
     raw_kpis = roadmap.get("kpis", [])
     metric_cards = []
     for kpi in raw_kpis[:4]:
@@ -482,7 +586,7 @@ def build_html_audit_report(audit):
         {
             "name": "Overall audit health",
             "value": f"{average_score}/100" if average_score is not None else "Not scored",
-            "target": "Target: improvement plan approved",
+            "target": "Target: improvement plan agreed",
         },
         {
             "name": "Priority findings",
@@ -491,37 +595,35 @@ def build_html_audit_report(audit):
         },
         {
             "name": "Evidence captured",
-            "value": str(len(evidence_items)),
+            "value": str(evidence_total),
             "target": "Target: decisions supported by evidence",
         },
         {
             "name": "Assessment coverage",
             "value": f"{len(scored_modules)}/{len(modules)}",
-            "target": "Target: all required modules reviewed",
+            "target": "Target: every audit module reviewed",
         },
     ]
     metric_cards.extend(fallback_metrics[:max(0, 4 - len(metric_cards))])
-    approved_at = timezone.localtime(audit.approved_at or audit.updated_at)
+    team = snapshot.get("team_assignments") or {}
     context = {
-        "audit": audit,
+        "audit": {"client": client, "goal": snapshot.get("goal", ""), "audit_type": snapshot.get("audit_type", "")},
         "modules": modules,
         "scored_modules": scored_modules,
         "findings": findings,
-        "evidence_items": evidence_items,
         "average_score": average_score,
         "roadmap_items": roadmap.get("items", []),
         "kpis": raw_kpis,
         "metric_cards": metric_cards,
         "headline_findings": findings[:3],
         "additional_findings": findings[3:],
-        "approved_at": approved_at,
-        "owner_name": audit.owner.get_full_name() or audit.owner.email or audit.owner.get_username(),
-        "reviewer_name": (
-            audit.approved_by.get_full_name() or audit.approved_by.email or audit.approved_by.get_username()
-            if audit.approved_by else "Quality reviewer"
-        ),
+        "report_date": timezone.localtime(report_date or timezone.now()),
+        "owner_name": team.get("creator_name") or snapshot.get("owner_name") or "AuditPulse",
+        "reporting_manager": team.get("reporting_manager", ""),
+        "version_label": version_label,
     }
     html = render_to_string("audits/audit_report.html", context)
+    filename = f"{slugify(client) or 'client'}-audit-report{('-' + version_label.lower().replace('.', '-')) if version_label else ''}.pdf"
 
     # The browser print engine supports the modern CSS used by the supplied
     # reference (grid, gradients, print colours and page-break rules).
@@ -557,10 +659,8 @@ def build_html_audit_report(audit):
                 check=False,
             )
             if result.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 1024:
-                pdf = pdf_path.read_bytes()
-                filename = f"{slugify(audit.client) or 'client'}-audit-report.pdf"
                 return FileResponse(
-                    BytesIO(pdf),
+                    BytesIO(pdf_path.read_bytes()),
                     as_attachment=True,
                     filename=filename,
                     content_type="application/pdf",
@@ -583,6 +683,7 @@ def build_html_audit_report(audit):
     pdf = pdf_buffer.getvalue()
     document = fitz.open(stream=pdf, filetype="pdf")
     page_total = len(document)
+    footer_label = f"AuditPulse - {client}" + (f" - {version_label}" if version_label else "")
     for page_number, page in enumerate(document, start=1):
         page.draw_line(
             fitz.Point(40, page_rect.height - 34),
@@ -592,7 +693,7 @@ def build_html_audit_report(audit):
         )
         page.insert_text(
             fitz.Point(40, page_rect.height - 20),
-            f"AuditPulse - {audit.client}",
+            footer_label,
             fontsize=7,
             color=(0.41, 0.46, 0.54),
         )
@@ -604,7 +705,6 @@ def build_html_audit_report(audit):
         )
     pdf = document.tobytes(garbage=4, deflate=True)
     document.close()
-    filename = f"{slugify(audit.client) or 'client'}-audit-report.pdf"
     return FileResponse(
         BytesIO(pdf),
         as_attachment=True,
@@ -614,7 +714,8 @@ def build_html_audit_report(audit):
 
 
 def build_audit_report(audit):
-    return build_html_audit_report(audit)
+    """Report for the audit as it is right now (the working copy)."""
+    return render_report_pdf(snapshot_audit(audit), version_label="")
 
 
 def build_legacy_audit_report(audit):

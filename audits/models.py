@@ -128,3 +128,38 @@ class Finding(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class AuditVersion(models.Model):
+    """A frozen copy of an audit, saved when the user clicks "Save as new version".
+
+    Earlier versions are never overwritten, so each one stays viewable and its
+    report stays downloadable exactly as it was when the version was saved.
+    """
+
+    audit = models.ForeignKey(Audit, on_delete=models.CASCADE, related_name="versions")
+    major = models.PositiveSmallIntegerField()
+    minor = models.PositiveSmallIntegerField()
+    note = models.CharField(max_length=500, blank=True)
+    snapshot = models.JSONField(default=dict)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="audit_versions",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-major", "-minor"]
+        constraints = [
+            models.UniqueConstraint(fields=["audit", "major", "minor"], name="unique_audit_version_number"),
+        ]
+
+    @property
+    def label(self):
+        return f"V{self.major}.{self.minor}"
+
+    def __str__(self):
+        return f"{self.audit.client} {self.label}"
