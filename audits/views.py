@@ -1,10 +1,12 @@
 from io import BytesIO
+import logging
 import os
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
 import subprocess
 import tempfile
+import time
 from xml.sax.saxutils import escape
 from uuid import uuid4
 
@@ -42,6 +44,7 @@ from reportlab.platypus import (
 )
 
 from .catalog import ENGAGEMENT_PACKAGES
+from .request_logging import mask_email
 from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 from .serializers import (
     AuditModuleSerializer,
@@ -55,18 +58,30 @@ from .serializers import (
 )
 
 
+logger = logging.getLogger("auditpulse")
+
+
 class EmailTokenObtainPairView(TokenObtainPairView):
     serializer_class = EmailTokenObtainPairSerializer
     permission_classes = [permissions.AllowAny]
 
     def post(self, request, *args, **kwargs):
+        email = mask_email(request.data.get("email", "") if hasattr(request.data, "get") else "")
+        logger.info("   login: attempt for %s", email)
+        started = time.perf_counter()
         serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except ValidationError:
+            logger.warning("   login: rejected for %s after %.0f ms", email, (time.perf_counter() - started) * 1000)
+            raise
+        checked_ms = (time.perf_counter() - started) * 1000
         tokens = dict(serializer.validated_data)
         refresh_token = tokens.pop("refresh")
         update_last_login(None, serializer.user)
         response = Response(tokens, status=status.HTTP_200_OK)
         set_refresh_cookie(response, refresh_token)
+        logger.info("   login: success for %s (credentials + tokens %.0f ms, total %.0f ms)", email, checked_ms, (time.perf_counter() - started) * 1000)
         return response
 
 
@@ -98,6 +113,7 @@ class RefreshCookieView(GenericAPIView):
     def post(self, request, *args, **kwargs):
         refresh_token = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE)
         if not refresh_token:
+            logger.info("   refresh: no session cookie sent (user is signed out, or frontend and API use different hosts)")
             response = Response({"detail": "Refresh session is missing. Please sign in again."}, status=status.HTTP_401_UNAUTHORIZED)
             clear_refresh_cookie(response)
             return response
@@ -105,11 +121,13 @@ class RefreshCookieView(GenericAPIView):
         try:
             serializer.is_valid(raise_exception=True)
         except (AuthenticationFailed, InvalidToken, TokenError):
+            logger.info("   refresh: session cookie is invalid or expired")
             response = Response({"detail": "Refresh session is invalid or expired. Please sign in again."}, status=status.HTTP_401_UNAUTHORIZED)
             clear_refresh_cookie(response)
             return response
         tokens = dict(serializer.validated_data)
         rotated_refresh = tokens.pop("refresh", None)
+        logger.info("   refresh: session renewed")
         response = Response(tokens, status=status.HTTP_200_OK)
         if rotated_refresh:
             set_refresh_cookie(response, rotated_refresh)
@@ -127,6 +145,7 @@ class LogoutView(GenericAPIView):
                 RefreshToken(refresh_token).blacklist()
             except (AuthenticationFailed, InvalidToken, TokenError):
                 pass
+        logger.info("   logout: session ended")
         response = Response(status=status.HTTP_204_NO_CONTENT)
         clear_refresh_cookie(response)
         return response
@@ -148,6 +167,7 @@ class RegisterView(GenericAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         refresh_token = result.pop("refresh")
+        logger.info("   register: new account %s", mask_email(request.data.get("email", "")))
         response = Response(result, status=status.HTTP_201_CREATED)
         set_refresh_cookie(response, refresh_token)
         return response
@@ -330,6 +350,7 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
                 snapshot=snapshot_audit(locked),
                 created_by=request.user,
             )
+        logger.info("   versions: saved %s for %s", version.label, locked.client)
         return Response(AuditVersionSerializer(version).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["get"], url_path=r"versions/(?P<version_id>[0-9]+)/report")
@@ -559,6 +580,8 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
     only) and findings are ordered Critical -> High -> Medium -> Low.
     """
     client = snapshot.get("client") or "Client"
+    report_started = time.perf_counter()
+    logger.info("   report: building PDF for %s%s", client, f" ({version_label})" if version_label else "")
     modules = snapshot.get("modules", [])
     scored_modules = [module for module in modules if module.get("assessment_score") is not None]
     evidence_total = sum(len(module.get("evidence", [])) for module in modules)
@@ -659,6 +682,7 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
                 check=False,
             )
             if result.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 1024:
+                logger.info("   report: PDF ready via browser engine in %.0f ms", (time.perf_counter() - report_started) * 1000)
                 return FileResponse(
                     BytesIO(pdf_path.read_bytes()),
                     as_attachment=True,
@@ -705,6 +729,7 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
         )
     pdf = document.tobytes(garbage=4, deflate=True)
     document.close()
+    logger.info("   report: PDF ready via built-in engine in %.0f ms (%d pages)", (time.perf_counter() - report_started) * 1000, page_total)
     return FileResponse(
         BytesIO(pdf),
         as_attachment=True,

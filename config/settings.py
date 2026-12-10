@@ -58,6 +58,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # Prints every API request with its duration in the terminal (see audits/request_logging.py).
+    "audits.request_logging.RequestTimingMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -157,6 +159,25 @@ SIMPLE_JWT = {
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": True,
+}
+
+# Terminal logging. AUDITPULSE_LOG_LEVEL=DEBUG shows extra detail, WARNING shows only problems.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "auditpulse": {"format": "[%(asctime)s] %(levelname)-5s %(message)s", "datefmt": "%H:%M:%S"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "formatter": "auditpulse"},
+    },
+    "loggers": {
+        "auditpulse": {
+            "handlers": ["console"],
+            "level": os.environ.get("AUDITPULSE_LOG_LEVEL", "INFO").upper(),
+            "propagate": False,
+        },
+    },
 }
 
 AUTH_REFRESH_COOKIE = "fieldnotes_refresh"
