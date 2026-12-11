@@ -670,3 +670,86 @@ class AuditWorkflowTests(APITestCase):
         public_view = self.client.get(f"/api/shared-audits/{shared.data['token']}/")
         self.assertEqual(public_view.status_code, 200)
         self.assertEqual([item["priority"] for item in public_view.data["findings"]], ["critical", "high", "medium", "low"])
+
+    def test_public_report_page_renders_any_audit_and_serves_only_its_images(self):
+        import base64
+        from uuid import uuid4
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        )
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.audit_type = "SEO audit"
+            audit.website_url = "https://www.example.com"
+            audit.share_token = uuid4()
+            audit.save()
+            module = audit.modules.get(key="seo")
+            module.assessment_notes = "Search engines struggle to crawl key pages."
+            module.save()
+            image = Evidence.objects.create(
+                audit=audit, module=module, label="Missing sitemap", added_by=self.owner,
+                attachment=SimpleUploadedFile("sitemap.png", png, content_type="image/png"),
+            )
+            text_file = Evidence.objects.create(
+                audit=audit, module=module, label="Crawl notes", added_by=self.owner,
+                attachment=SimpleUploadedFile("notes.txt", b"private", content_type="text/plain"),
+            )
+
+            page = self.client.get(f"/api/shared-audits/{audit.share_token}/report/")
+            self.assertEqual(page.status_code, 200)
+            html = page.content.decode()
+            self.assertIn("Quarterly report client", html)
+            self.assertIn("Seo Audit".replace("Seo", "SEO"), html)
+            self.assertIn("Search engines struggle to crawl key pages.", html)
+            positions = [html.index(title) for title in ("Critical item", "High item", "Medium item", "Low item")]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn(f"/api/shared-audits/{audit.share_token}/evidence/{image.id}/", html)
+            self.assertNotIn(f"/evidence/{text_file.id}/", html)
+            self.assertNotIn("What Does This Mean?", html)
+            self.assertIn("s.wordpress.com/mshots/v1/https%3A%2F%2Fwww.example.com", html)
+
+            audit.delivery_data = {"include_summary": True}
+            audit.save(update_fields=["delivery_data"])
+            with_summary = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+            self.assertIn("What Does This Mean?", with_summary)
+
+            served = self.client.get(f"/api/shared-audits/{audit.share_token}/evidence/{image.id}/")
+            self.assertEqual(served.status_code, 200)
+            self.assertEqual(b"".join(served.streaming_content), png)
+            served.close()
+            self.assertEqual(self.client.get(f"/api/shared-audits/{audit.share_token}/evidence/{text_file.id}/").status_code, 404)
+            self.assertEqual(self.client.get(f"/api/shared-audits/{uuid4()}/evidence/{image.id}/").status_code, 404)
+
+            old_token = audit.share_token
+            audit.share_token = None
+            audit.save(update_fields=["share_token"])
+            self.assertEqual(self.client.get(f"/api/shared-audits/{old_token}/report/").status_code, 404)
+            self.assertEqual(self.client.get(f"/api/shared-audits/{old_token}/evidence/{image.id}/").status_code, 404)
+
+    def test_public_report_uses_the_latest_saved_version(self):
+        from uuid import uuid4
+
+        audit = self.make_reportable_audit()
+        audit.share_token = uuid4()
+        audit.save(update_fields=["share_token"])
+        self.sign_in()
+        saved = self.client.post(f"/api/audits/{audit.id}/versions/", {"note": "Initial"}, format="json")
+        self.assertEqual(saved.data["label"], "V1.0")
+        Finding.objects.create(
+            audit=audit, module=audit.modules.first(), title="Added after V1.0", evidence="e",
+            impact="i", recommendation="r", priority="critical",
+        )
+        self.client.force_authenticate(user=None)
+        html = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+        self.assertIn("V1.0", html)
+        self.assertNotIn("Added after V1.0", html)
+
+    def test_public_report_handles_an_empty_audit(self):
+        from uuid import uuid4
+
+        audit = Audit.objects.create(client="Empty Co", owner=self.owner, share_token=uuid4())
+        page = self.client.get(f"/api/shared-audits/{audit.share_token}/report/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("Empty Co", page.content.decode())
+

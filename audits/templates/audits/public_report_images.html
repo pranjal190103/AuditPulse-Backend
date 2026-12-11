@@ -1,0 +1,27 @@
+        {% if images|length == 1 %}
+        <div class="carousel">
+          <div class="caption">{{ images.0.caption }}</div>
+          <a href="{{ images.0.url }}" class="hover-to-zoom" data-zoom data-caption="{{ images.0.caption }}">
+            <span class="hover-text">Click to zoom</span>
+            <img src="{{ images.0.url }}" alt="{{ images.0.caption }}" style="border-radius: 16px;" loading="lazy"{% if images.0.auto %} data-mshots{% endif %}>
+          </a>
+        </div>
+        {% elif images %}
+        <div class="carousel" data-carousel>
+          <button class="car-btn prev" type="button" aria-label="Previous" onclick="moveSlide(this,-1)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M10.8276 12.0007L15.7773 7.05093L14.3631 5.63672L7.99916 12.0007L14.3631 18.3646L15.7773 16.9504L10.8276 12.0007Z" fill="#1A2027"/></svg></button>
+          <div class="carousel-viewport">
+            <div class="slides">
+              {% for image in images %}
+              <div class="slide">
+                <a href="{{ image.url }}" class="hover-to-zoom" data-zoom data-caption="{{ image.caption }}">
+                  <span class="hover-text">Click to zoom</span>
+                  <img src="{{ image.url }}" alt="{{ image.caption }}" style="border-radius: 16px;" loading="lazy"{% if image.auto %} data-mshots{% endif %}>
+                </a>
+                <div class="caption">{{ image.caption }}</div>
+              </div>
+              {% endfor %}
+            </div>
+          </div>
+          <button class="car-btn next" type="button" aria-label="Next" onclick="moveSlide(this,1)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M13.1724 12.0007L8.22266 7.05093L9.63688 5.63672L16.0008 12.0007L9.63688 18.3646L8.22266 16.9504L13.1724 12.0007Z" fill="#1A2027"/></svg></button>
+        </div>
+        {% endif %}

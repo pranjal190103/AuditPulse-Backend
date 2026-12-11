@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ audit_type }} — {{ client }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>{% include "audits/public_report.css" %}</style>
+</head>
+<body>
+
+  <section class="cover">
+    <div class="cover-copy">
+      <div class="logo">{% include "audits/ve_logo.svg" %}</div>
+      <div class="flex" style="flex-flow: column; flex: 1;">
+        <div class="flex" style="flex-flow: column; justify-content: center; flex: 1;">
+          <div class="cover-title">{{ audit_type }}</div>
+          {% if cover_sub %}<div class="cover-sub">{{ cover_sub }}</div>{% endif %}
+        </div>
+        <div class="flex">
+          <div class="prepared flex-full">
+            <div class="prepared-label">Prepared for:</div>
+            <strong style="font-weight: 500;">{{ client }}</strong>
+            {% if industry %}<span style="opacity: .5; font-weight: 300;">{{ industry }}</span><br>{% endif %}
+            {% if website %}<a href="{{ website }}" target="_blank" rel="noreferrer" style="font-weight: 300;"><span class="underline">{{ domain }}</span> ↗</a>{% endif %}
+          </div>
+          <div class="date" style="font-weight: 300;">{{ report_date|date:"F j, Y" }}{% if version_label %} · {{ version_label }}{% endif %}</div>
+        </div>
+      </div>
+    </div>
+    <div class="browser" aria-label="Website preview">
+      <div class="browser-frame">
+        <div class="toolbar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="address">{{ domain|default:client }}</span></div>
+        {% if cover_image %}
+          <div class="screen"><img src="{{ cover_image.url }}" alt="{{ cover_image.caption }}"{% if cover_image.auto %} data-mshots{% endif %}></div>
+        {% else %}
+          <div class="screen placeholder"><span class="initials">{{ initials }}</span><span class="domain">{{ domain|default:client }}</span></div>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
+  <nav class="sticky-nav">
+    <div class="scroll-indicator" aria-hidden="true"><div class="scroll-indicator-fill" id="scrollIndicator" style="width: 0%;"></div></div>
+    <div class="container nav-inner">
+      <div class="nav-title"><strong>{{ audit_type }}</strong><span>{{ client }}{% if industry %}, {{ industry }}{% endif %}</span></div>
+      <div class="nav-actions">
+        <ul class="menu">
+          <li>
+            <button class="nav-link" type="button"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M6.66667 3.33329H17.5V4.99996H6.66667V3.33329ZM2.5 2.91663H5V5.41663H2.5V2.91663ZM2.5 8.74996H5V11.25H2.5V8.74996ZM2.5 14.5833H5V17.0833H2.5V14.5833ZM6.66667 9.16663H17.5V10.8333H6.66667V9.16663ZM6.66667 15H17.5V16.6666H6.66667V15Z" fill="#1A2027"/></svg><span>Index</span></button>
+            <ul class="submenu">
+              {% if opportunities %}<li><a href="#TopOpportunities">Top Opportunities</a></li>{% endif %}
+              <li><a href="#Overview">Overview</a></li>
+              {% for section in sections %}<li><a href="#{{ section.anchor }}">{{ section.title }}</a></li>{% endfor %}
+              {% if scorecard %}<li><a href="#Scorecard">Scorecard by Area</a></li>{% endif %}
+              {% if roadmap_groups %}<li><a href="#Roadmap">Roadmap</a></li>{% endif %}
+            </ul>
+          </li>
+        </ul>
+        <button class="nav-link" type="button" onclick="window.print()"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14.167 1.66663C14.6272 1.66663 15.0003 2.03973 15.0003 2.49996V5.83329H17.5003C17.9606 5.83329 18.3337 6.20639 18.3337 6.66663V15C18.3337 15.4602 17.9606 15.8333 17.5003 15.8333H15.0003V17.5C15.0003 17.9602 14.6272 18.3333 14.167 18.3333H5.83366C5.37343 18.3333 5.00033 17.9602 5.00033 17.5V15.8333H2.50033C2.04009 15.8333 1.66699 15.4602 1.66699 15V6.66663C1.66699 6.20639 2.04009 5.83329 2.50033 5.83329H5.00033V2.49996C5.00033 2.03973 5.37343 1.66663 5.83366 1.66663H14.167ZM13.3337 14.1666H6.66699V16.6666H13.3337V14.1666ZM16.667 7.49996H3.33366V14.1666H5.00033V13.3333C5.00033 12.873 5.37343 12.5 5.83366 12.5H14.167C14.6272 12.5 15.0003 12.873 15.0003 13.3333V14.1666H16.667V7.49996ZM6.66699 8.33329V9.99996H4.16699V8.33329H6.66699ZM13.3337 3.33329H6.66699V5.83329H13.3337V3.33329Z" fill="#1A2027"/></svg><span>Print</span></button>
+        <button class="nav-link" type="button" onclick="downloadHtml()"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.5 15.8333H17.5V17.5H2.5V15.8333ZM10.8333 10.9763L15.8926 5.91704L17.0711 7.09556L10 14.1666L2.92893 7.09556L4.10744 5.91704L9.16667 10.9763V1.66663H10.8333V10.9763Z" fill="#1A2027"/></svg><span>Download</span></button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="top">
+    {% if opportunities %}
+    <section class="section" id="TopOpportunities">
+      <div class="container">
+        <div class="eyebrow">Top Opportunities</div>
+        <h2>{{ opportunities|length }} Clear Opportunit{{ opportunities|length|pluralize:"y,ies" }} to Improve</h2>
+        <p class="lead">The biggest gaps are in {% for item in opportunities %}{% if not forloop.first %}{% if forloop.last %} and {% else %}, {% endif %}{% endif %}{{ item.title }}{% endfor %}.</p>
+        <div class="opp-grid" style="margin-top:64px">
+          {% for item in opportunities %}
+          <a class="opp-card {{ item.tone }}" href="#{{ item.anchor }}" style="text-decoration:none">
+            <div>
+              <div class="num" style="color:{{ item.color }}">{{ item.number }}</div>
+              <div class="opp-title" style="color:{{ item.color }}">{{ item.title }}</div>
+              <div class="opp-desc">{{ item.desc }}</div>
+            </div>
+            <div><span class="pill {{ item.pill }}">{{ item.pill_text }}</span>
+              <div class="opp-action"><span class="underline">Click to know more</span> →</div>
+            </div>
+          </a>
+          {% endfor %}
+        </div>
+        <p style="font-size:20px;line-height:26px;margin-top:32px">The priority is to fix the highest-impact issues first, then build on those improvements.</p>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="section alt" id="Overview">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }}</div>
+        <h2>Current Performance</h2>
+        <p class="lead">{% if goal %}{{ goal }}{% else %}A summary of what was reviewed and how {{ client }} is performing today.{% endif %}</p>
+        <div class="stats" style="margin-top:64px">
+          {% for stat in stats %}
+          <div class="card stat">
+            <div class="label">{{ stat.label }}</div>
+            <div class="value">{{ stat.value }}{% if stat.pill %} <span class="pill {{ stat.pill.cls }}">{{ stat.pill.text }}</span>{% endif %}</div>
+          </div>
+          {% endfor %}
+        </div>
+        {% if kpis %}
+        <div class="stats" style="margin-top:16px">
+          {% for kpi in kpis %}
+          <div class="card stat">
+            <div class="label">{{ kpi.name }}</div>
+            <div class="value">{{ kpi.value }} <span class="pill good">Target {{ kpi.target }}</span></div>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if overview_images %}{% include "audits/public_report_images.html" with images=overview_images %}{% endif %}
+        {% if summary %}
+        <div class="info">
+          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM11 15V17H13V15H11ZM13 13.3551C14.4457 12.9248 15.5 11.5855 15.5 10C15.5 8.067 13.933 6.5 12 6.5C10.302 6.5 8.88637 7.70919 8.56731 9.31346L10.5288 9.70577C10.6656 9.01823 11.2723 8.5 12 8.5C12.8284 8.5 13.5 9.17157 13.5 10C13.5 10.8284 12.8284 11.5 12 11.5C11.4477 11.5 11 11.9477 11 12.5V14H13V13.3551Z" fill="#0E2EC9"/></svg></div>
+          <div>
+            <h3>What Does This Mean?</h3>
+            <p>{{ summary }}</p>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+    </section>
+
+    {% for section in sections %}
+    <section class="section{% if section.alt %} alt{% endif %}" id="{{ section.anchor }}">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Finding {{ section.number }} · {{ section.title }}</div>
+        <h2>{{ section.title }}{% if section.score is not None %}<span class="pill {{ section.score_pill.cls }} score-pill">Score {{ section.score }}/100</span>{% endif %}</h2>
+        {% if section.notes %}<p class="lead">{{ section.notes }}</p>{% endif %}
+
+        {% if section.findings %}
+        <div class="finding-list" style="margin-top:64px">
+          {% for finding in section.findings %}
+          <div class="card finding">
+            <div>
+              <h3>{{ finding.title }}</h3>
+              {% if finding.text %}<p>{{ finding.text }}</p>{% endif %}
+            </div><span class="pill {{ finding.pill }}">{{ finding.label }}</span>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if section.why or section.benchmark %}
+        <div class="info">
+          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM11 15V17H13V15H11ZM13 13.3551C14.4457 12.9248 15.5 11.5855 15.5 10C15.5 8.067 13.933 6.5 12 6.5C10.302 6.5 8.88637 7.70919 8.56731 9.31346L10.5288 9.70577C10.6656 9.01823 11.2723 8.5 12 8.5C12.8284 8.5 13.5 9.17157 13.5 10C13.5 10.8284 12.8284 11.5 12 11.5C11.4477 11.5 11 11.9477 11 12.5V14H13V13.3551Z" fill="#0E2EC9"/></svg></div>
+          <div>
+            <h3>Why It Matters?</h3>
+            {% if section.benchmark %}<p><strong>{{ section.benchmark }}</strong></p>{% endif %}
+            {% if section.why %}<ol>{% for item in section.why %}<li>{{ item }}</li>{% endfor %}</ol>{% endif %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% if section.actions %}
+        <div class="info action">
+          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M11 5.07089C7.93431 5.5094 5.5094 7.93431 5.07089 11H7V13H5.07089C5.5094 16.0657 7.93431 18.4906 11 18.9291V17H13V18.9291C16.0657 18.4906 18.4906 16.0657 18.9291 13H17V11H18.9291C18.4906 7.93431 16.0657 5.5094 13 5.07089V7H11V5.07089ZM3.05493 11C3.51608 6.82838 6.82838 3.51608 11 3.05493V1H13V3.05493C17.1716 3.51608 20.4839 6.82838 20.9451 11H23V13H20.9451C20.4839 17.1716 17.1716 20.4839 13 20.9451V23H11V20.9451C6.82838 20.4839 3.51608 17.1716 3.05493 13H1V11H3.05493ZM15 12C15 13.6569 13.6569 15 12 15C10.3431 15 9 13.6569 9 12C9 10.3431 10.3431 9 12 9C13.6569 9 15 10.3431 15 12Z" fill="#0E2EC9"/></svg></div>
+          <div>
+            <h3>Recommended Action</h3>
+            {% if section.actions|length == 1 %}<p style="margin-bottom: 0;">{{ section.actions.0 }}</p>{% else %}<ul>{% for item in section.actions %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% include "audits/public_report_images.html" with images=section.images %}
+      </div>
+    </section>
+    {% endfor %}
+
+    {% if scorecard %}
+    <section class="section{% if sections|length|divisibleby:2 %}{% else %} alt{% endif %}" id="Scorecard">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Scorecard</div>
+        <h2>How Each Area Scored</h2>
+        <p class="lead">Scores come from the assessment of each area; findings are the issues recorded for it.</p>
+        <div class="card table-card" style="margin-top:64px">
+          <table>
+            <thead><tr><th>Area</th><th>Score</th><th>Findings</th><th>Highest priority</th></tr></thead>
+            <tbody>
+              {% for module in scorecard %}
+              <tr>
+                <td>{{ module.title }}</td>
+                <td>{% if module.score is not None %}{{ module.score }}/100{% else %}—{% endif %}</td>
+                <td>{{ module.finding_count }}</td>
+                <td>{% if module.findings %}<span class="pill {{ module.findings.0.pill }}">{{ module.findings.0.label }}</span>{% else %}—{% endif %}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    {% endif %}
+
+    {% if roadmap_groups %}
+    <section class="section" id="Roadmap">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Roadmap</div>
+        <h2>From Audit Findings to Growth</h2>
+        <p class="lead">A simple plan to fix the basics first, then build on them.</p>
+        <div style="margin-top:64px">
+          {% for group in roadmap_groups %}
+          <div style="font-size: 16px; line-height: 22px; margin: {% if forloop.first %}0 0 16px{% else %}16px 0{% endif %};"><strong>{{ group.heading }}</strong></div>
+          <div class="timeline-item">
+            <div class="connector"><div class="point"></div><div class="line"></div></div>
+            <div class="timeline-body">
+              <div class="card timeline-card">
+                <div class="timeline-head">
+                  <div><h3>{{ group.title }}</h3><h4>{{ group.subtitle }}</h4></div>
+                  {% if group.pill %}<div><span class="pill {{ group.pill.cls }}">{{ group.pill.text }}</span></div>{% endif %}
+                </div>
+                <ul>{% for item in group.items %}<li>{{ item }}</li>{% endfor %}</ul>
+              </div>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+    </section>
+    {% endif %}
+
+    <section class="section dark">
+      <div class="container">
+        <div class="eyebrow" style="color:#03d5b2">About this report</div>
+        <h2>Prepared by Virtual Employee</h2>
+        <p class="lead">{{ audit_type }} for {{ client }}{% if version_label %}, version {{ version_label }}{% endif %}, {{ report_date|date:"F j, Y" }}.</p>
+        <div class="report-footer">
+          {% if creator %}Prepared by {{ creator }}{% endif %}{% if creator and manager %} · {% endif %}{% if manager %}Reporting manager: {{ manager }}{% endif %}
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="lightbox" id="lightbox" aria-hidden="true">
+    <button class="lightbox-close" type="button" aria-label="Close">×</button>
+    <img alt="">
+    <div class="lightbox-caption"></div>
+  </div>
+
+  <script>
+    function moveSlide(btn, dir) {
+      const root = btn.closest('[data-carousel]');
+      const slides = root.querySelector('.slides');
+      const items = [...root.querySelectorAll('.slide')];
+      let idx = Number(root.dataset.index || 0) + dir;
+      if (idx < 0) idx = items.length - 1;
+      if (idx >= items.length) idx = 0;
+      root.dataset.index = idx;
+      slides.style.transform = `translateX(-${idx * 100}%)`;
+    }
+    function downloadHtml() {
+      const blob = new Blob(['<!DOCTYPE html>\n' + document.documentElement.outerHTML], { type: 'text/html' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = "{{ download_name|escapejs }}";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    function updateScrollIndicator() {
+      const indicator = document.getElementById('scrollIndicator');
+      if (!indicator) return;
+      const scrollable = document.documentElement.scrollHeight - window.innerHeight;
+      const progress = scrollable > 0 ? (window.scrollY / scrollable) * 100 : 0;
+      indicator.style.width = Math.min(100, Math.max(0, progress)) + '%';
+    }
+    window.addEventListener('scroll', updateScrollIndicator, { passive: true });
+    window.addEventListener('resize', updateScrollIndicator);
+    window.addEventListener('load', updateScrollIndicator);
+
+    const lightbox = document.getElementById('lightbox');
+    document.querySelectorAll('[data-zoom]').forEach((link) => {
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        lightbox.querySelector('img').src = link.getAttribute('href');
+        lightbox.querySelector('.lightbox-caption').textContent = link.dataset.caption || '';
+        lightbox.classList.add('open');
+      });
+    });
+    const closeLightbox = () => lightbox.classList.remove('open');
+    lightbox.addEventListener('click', closeLightbox);
+    document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeLightbox(); });
+    // WordPress mShots shows a "generating" placeholder on the first request; reload a couple of times.
+    document.querySelectorAll('img[data-mshots]').forEach((img) => {
+      const base = img.getAttribute('src');
+      [6000, 16000].forEach((delay, attempt) => setTimeout(() => { img.src = base + '&r=' + (attempt + 1); }, delay));
+    });
+    document.querySelectorAll('img').forEach((img) => img.addEventListener('error', () => {
+      const screen = img.closest('.browser-frame .screen');
+      if (screen) {
+        screen.classList.add('placeholder');
+        screen.innerHTML = '<span class="initials">{{ initials|escapejs }}</span><span class="domain">{{ domain|default:client|escapejs }}</span>';
+        return;
+      }
+      const slide = img.closest('.slide, .carousel');
+      if (slide) slide.style.display = 'none';
+    }));
+  </script>
+</body>
+</html>

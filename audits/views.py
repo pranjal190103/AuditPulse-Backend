@@ -15,8 +15,10 @@ import fitz
 from django.conf import settings
 from django.contrib.auth.models import update_last_login
 from django.db import IntegrityError, transaction
-from django.http import FileResponse
+from django.http import FileResponse, Http404, HttpResponse
 from django.template.loader import render_to_string
+from django.urls import reverse
+from django.views.decorators.http import require_GET
 from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import filters, permissions, status, viewsets
@@ -497,6 +499,11 @@ def shared_audit(request, token):
 
 PRIORITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 PRIORITY_LABELS = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+
+
+def is_image_attachment(attachment):
+    return bool(attachment) and os.path.splitext(attachment.name)[1].lower() in IMAGE_EXTENSIONS
 
 
 def display_name(user):
@@ -536,6 +543,8 @@ def snapshot_audit(audit):
                 "benchmark_notes": module.benchmark_notes,
                 "evidence": [
                     {
+                        "id": item.id,
+                        "is_image": is_image_attachment(item.attachment),
                         "label": item.label,
                         "source_url": item.source_url,
                         "notes": item.notes,
@@ -1004,3 +1013,288 @@ def build_legacy_audit_report(audit):
 @permission_classes([permissions.AllowAny])
 def health_check(request):
     return Response({"status": "ok", "time": timezone.now()})
+
+
+# ---------------------------------------------------------------------------
+# Public client report (share link). Styled like the VE SEO audit reference and
+# generated from the audit's latest saved version (or the current audit if no
+# version has been saved yet). Sections, cards and image carousels repeat or hide
+# themselves to fit whatever each audit contains.
+# ---------------------------------------------------------------------------
+
+PRIORITY_PILL = {"critical": "critical", "high": "high", "medium": "med", "low": "low"}
+PHASE_ORDER = ["Days 1–30", "Days 31–60", "Days 61–90"]
+PHASE_TITLES = {
+    "Days 1–30": ("First 30 Days", "Fix the Foundation"),
+    "Days 31–60": ("30–60 Days", "Build on the Fixes"),
+    "Days 61–90": ("60–90 Days", "Grow and Optimise"),
+}
+
+
+def mshots_url(website, width, height, viewport_width=None, viewport_height=None):
+    """Free, keyless website screenshot from WordPress.com mShots (rendered on their servers)."""
+    from urllib.parse import quote, urlencode
+
+    params = {"w": width, "h": height}
+    if viewport_width:
+        params.update({"vpw": viewport_width, "vph": viewport_height})
+    return f"https://s.wordpress.com/mshots/v1/{quote(website, safe='')}?{urlencode(params)}"
+
+
+def nice_title(text):
+    words = str(text or "").replace("_", " ").split()
+    return " ".join(word if word.isupper() else word[:1].upper() + word[1:] for word in words)
+
+
+def score_pill(score):
+    if score is None:
+        return None
+    if score >= 70:
+        return {"cls": "good", "text": "Good"}
+    if score >= 40:
+        return {"cls": "med", "text": "Needs work"}
+    return {"cls": "high", "text": "Weak"}
+
+
+def unique_texts(values, limit):
+    seen, result = set(), []
+    for value in values:
+        text = str(value or "").strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            result.append(text)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def build_report_summary(client, audit_type, modules, findings, average_score):
+    if not modules:
+        return ""
+    counts = {key: sum(1 for finding in findings if finding.priority == key) for key in PRIORITY_ORDER}
+    urgent = counts["critical"] + counts["high"]
+    weakest = [module["title"] for module in sorted(
+        (module for module in modules if module.get("finding_count")),
+        key=lambda module: (module["best_rank"], -module["finding_count"]),
+    )[:3]]
+    parts = [
+        f"This {audit_type} for {client} reviewed {len(modules)} area{'s' if len(modules) != 1 else ''} "
+        f"and recorded {len(findings)} finding{'s' if len(findings) != 1 else ''}"
+        + (f", {urgent} of them critical or high priority." if urgent else ".")
+    ]
+    if weakest:
+        joined = weakest[0] if len(weakest) == 1 else ", ".join(weakest[:-1]) + " and " + weakest[-1]
+        parts.append(f"The biggest gaps are in {joined}.")
+    if average_score is not None:
+        parts.append(f"The overall assessment score is {average_score}/100.")
+    parts.append("Fixing the highest-priority items first will have the most impact, then the roadmap below builds on those fixes.")
+    return " ".join(parts)
+
+
+def build_public_report_context(audit, request):
+    latest = audit.versions.order_by("-major", "-minor").first()
+    snapshot = latest.snapshot if latest else snapshot_audit(audit)
+    version_label = latest.label if latest else ""
+    report_date = timezone.localtime(latest.created_at if latest else timezone.now())
+    client = snapshot.get("client") or audit.client
+    audit_type = nice_title(snapshot.get("audit_type") or audit.audit_type or "Digital audit")
+    team = snapshot.get("team_assignments") or {}
+
+    live_images = {}
+    for item in audit.evidence.select_related("module").all():
+        if is_image_attachment(item.attachment):
+            live_images.setdefault(item.module.key, []).append(item)
+    live_ids = {item.id for items in live_images.values() for item in items}
+
+    def evidence_url(evidence_id):
+        return request.build_absolute_uri(
+            reverse("public_report_evidence", kwargs={"token": audit.share_token, "evidence_id": evidence_id})
+        )
+
+    findings = sorted(
+        (ReportFinding(**finding) for finding in snapshot.get("findings", [])),
+        key=lambda finding: (PRIORITY_ORDER.get(finding.priority, 2), finding.created_at or ""),
+    )
+    modules = []
+    for module in snapshot.get("modules", []):
+        module_findings = [finding for finding in findings if finding.module_key == module.get("key")]
+        stored = module.get("evidence", [])
+        if any("id" in item for item in stored):
+            images = [
+                {"url": evidence_url(item["id"]), "caption": item.get("label", "")}
+                for item in stored
+                if item.get("is_image") and item.get("id") in live_ids
+            ]
+        else:  # versions saved before images were tracked
+            images = [{"url": evidence_url(item.id), "caption": item.label} for item in live_images.get(module.get("key"), [])]
+        best_rank = min((PRIORITY_ORDER.get(finding.priority, 2) for finding in module_findings), default=9)
+        score = module.get("assessment_score")
+        modules.append({
+            "key": module.get("key"),
+            "title": module.get("title", ""),
+            "anchor": f"area-{module.get('key')}",
+            "notes": (module.get("assessment_notes") or "").strip(),
+            "benchmark": (module.get("benchmark_notes") or "").strip(),
+            "score": score,
+            "score_pill": score_pill(score),
+            "findings": [
+                {
+                    "title": finding.title,
+                    "text": finding.problem or finding.impact or finding.evidence,
+                    "pill": PRIORITY_PILL.get(finding.priority, "med"),
+                    "label": f"{finding.get_priority_display()} Priority",
+                }
+                for finding in module_findings
+            ],
+            "why": unique_texts((finding.why_it_matters for finding in module_findings), 5),
+            "actions": unique_texts((finding.recommendation for finding in module_findings), 5),
+            "images": images,
+            "finding_count": len(module_findings),
+            "best_rank": best_rank,
+            "evidence_count": len(stored),
+        })
+
+    sections = [module for module in modules if module["findings"] or module["notes"] or module["images"]]
+    for index, section in enumerate(sections, start=1):
+        section["number"] = f"{index:02d}"
+        section["alt"] = index % 2 == 0
+
+    ranked = sorted((module for module in modules if module["finding_count"]), key=lambda module: (module["best_rank"], -module["finding_count"]))[:3]
+    opportunities = []
+    for index, module in enumerate(ranked, start=1):
+        rank_key = next((key for key, value in PRIORITY_ORDER.items() if value == module["best_rank"]), "medium")
+        label = PRIORITY_LABELS[rank_key]
+        count = module["finding_count"]
+        opportunities.append({
+            "number": f"{index:02d}",
+            "title": module["title"],
+            "anchor": module["anchor"],
+            "desc": module["findings"][0]["title"],
+            "tone": "danger" if rank_key in {"critical", "high"} else "warning" if rank_key == "medium" else "",
+            "color": "#b81414" if rank_key in {"critical", "high"} else "#6e4200" if rank_key == "medium" else "#1a2027",
+            "pill": PRIORITY_PILL[rank_key],
+            "pill_text": f"{count} issue{'s' if count != 1 else ''} found: {label} Priority",
+        })
+
+    scored = [module["score"] for module in modules if module["score"] is not None]
+    average_score = round(sum(scored) / len(scored)) if scored else None
+    urgent = sum(1 for finding in findings if finding.priority in {"critical", "high"})
+    stats = [
+        {"label": "Overall score", "value": f"{average_score}" if average_score is not None else "—", "pill": score_pill(average_score)},
+        {"label": "Areas reviewed", "value": str(len(modules)), "pill": None},
+        {"label": "Findings", "value": str(len(findings)), "pill": None},
+        {"label": "Critical & high", "value": str(urgent), "pill": {"cls": "high", "text": "Act first"} if urgent else None},
+        {"label": "Evidence items", "value": str(sum(module["evidence_count"] for module in modules)), "pill": None},
+    ]
+
+    roadmap = snapshot.get("roadmap_data") or {}
+    groups = {}
+    for item in roadmap.get("items", []):
+        groups.setdefault(item.get("phase") or "Next steps", []).append(item)
+    ordered = [phase for phase in PHASE_ORDER if phase in groups] + [phase for phase in groups if phase not in PHASE_ORDER]
+    roadmap_groups = []
+    for phase in ordered:
+        items = groups[phase]
+        heading, title = PHASE_TITLES.get(phase, (phase, "Next Steps"))
+        priorities = [PRIORITY_ORDER.get(item.get("priority"), 9) for item in items]
+        best = min(priorities) if priorities else 9
+        rank_key = next((key for key, value in PRIORITY_ORDER.items() if value == best), None)
+        owners = unique_texts((item.get("owner") for item in items), 3)
+        roadmap_groups.append({
+            "heading": heading,
+            "title": title,
+            "subtitle": ", ".join(owners) if owners else f"{len(items)} action{'s' if len(items) != 1 else ''}",
+            "pill": {"cls": PRIORITY_PILL[rank_key], "text": f"{PRIORITY_LABELS[rank_key]} Priority"} if rank_key else None,
+            "items": [item.get("title", "") for item in items],
+        })
+    kpis = [
+        {"name": kpi.get("name", ""), "value": f"{kpi.get('baseline') or '—'}{kpi.get('unit') or ''}", "target": f"{kpi.get('target') or '—'}{kpi.get('unit') or ''}"}
+        for kpi in roadmap.get("kpis", [])[:5]
+    ]
+
+    website = (snapshot.get("website_url") or "").strip()
+    if not website.startswith(("http://", "https://")):
+        website = ""
+    domain = website.split("//", 1)[-1].split("/", 1)[0] if website else ""
+
+    # Automatic screenshots of the client's website (no upload needed). Uploaded images always come first.
+    auto_images = [
+        {"url": mshots_url(website, 1280, 960), "caption": f"{domain} · desktop", "auto": True},
+        {"url": mshots_url(website, 390, 844, 390, 844), "caption": f"{domain} · mobile", "auto": True},
+    ] if website else []
+    website_module = next((module for module in modules if module["key"] == "website"), None)
+    overview_images = []
+    if website_module is not None:
+        website_module["images"] = website_module["images"] + auto_images
+        if website_module not in sections:
+            sections.insert(0, website_module)
+            for index, section in enumerate(sections, start=1):
+                section["number"] = f"{index:02d}"
+                section["alt"] = index % 2 == 0
+    else:
+        overview_images = auto_images
+
+    uploaded_website = next((image for image in (website_module or {}).get("images", []) if not image.get("auto")), None)
+    cover_image = uploaded_website or (auto_images[0] if auto_images else None)
+    if cover_image is None:
+        cover_image = next((module["images"][0] for module in modules if module["images"]), None)
+    include_summary = bool((audit.delivery_data or {}).get("include_summary"))
+    initials = "".join(word[:1] for word in client.split()[:2]).upper() or "AP"
+
+    return {
+        "client": client,
+        "audit_type": audit_type,
+        "cover_sub": " • ".join(module["title"] for module in modules[:4]) + (" • more" if len(modules) > 4 else ""),
+        "industry": snapshot.get("industry") or "",
+        "website": website,
+        "overview_images": overview_images,
+        "domain": domain,
+        "initials": initials,
+        "goal": (snapshot.get("goal") or "").strip(),
+        "report_date": report_date,
+        "version_label": version_label,
+        "creator": team.get("creator_name") or snapshot.get("owner_name") or "",
+        "manager": team.get("reporting_manager", ""),
+        "cover_image": cover_image,
+        "opportunities": opportunities,
+        "stats": stats,
+        "summary": build_report_summary(client, audit_type, modules, findings, average_score) if include_summary else "",
+        "sections": sections,
+        "scorecard": modules,
+        "roadmap_groups": roadmap_groups,
+        "kpis": kpis,
+        "download_name": f"{slugify(client) or 'client'}-{slugify(audit_type) or 'audit'}-report.html",
+    }
+
+
+@require_GET
+def public_report(request, token):
+    audit = Audit.objects.filter(share_token=token).first()
+    if audit is None:
+        return HttpResponse(
+            "<!DOCTYPE html><title>Report not available</title><p style='font-family:sans-serif;padding:40px'>"
+            "This report link is invalid or no longer active.</p>",
+            status=404,
+        )
+    context = build_public_report_context(audit, request)
+    logger.info("   public report: %s (%s)", audit.client, context["version_label"] or "working copy")
+    response = HttpResponse(render_to_string("audits/public_report.html", context))
+    response["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+
+@require_GET
+def public_report_evidence(request, token, evidence_id):
+    """Serve an evidence image that belongs to a shared audit. Only images, only for active links."""
+    evidence = Evidence.objects.filter(pk=evidence_id, audit__share_token=token).first()
+    if evidence is None or not is_image_attachment(evidence.attachment):
+        raise Http404("Image not found.")
+    try:
+        handle = evidence.attachment.open("rb")
+    except FileNotFoundError as error:
+        raise Http404("Image not found.") from error
+    response = FileResponse(handle)
+    response["Cache-Control"] = "private, max-age=3600"
+    response["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+

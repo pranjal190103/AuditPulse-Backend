@@ -11,6 +11,8 @@ from audits.views import (
     RefreshCookieView,
     RegisterView,
     health_check,
+    public_report,
+    public_report_evidence,
     shared_audit,
 )
 
@@ -28,5 +30,7 @@ urlpatterns = [
     path("api/auth/logout/", LogoutView.as_view(), name="logout"),
     path("api/health/", health_check, name="health_check"),
     path("api/shared-audits/<uuid:token>/", shared_audit, name="shared_audit"),
+    path("api/shared-audits/<uuid:token>/report/", public_report, name="public_report"),
+    path("api/shared-audits/<uuid:token>/evidence/<int:evidence_id>/", public_report_evidence, name="public_report_evidence"),
     path("api/", include(router.urls)),
 ]
