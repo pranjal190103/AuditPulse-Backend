@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ audit.client }} | AuditPulse report</title>
+  <title>{{ audit.client }} | AuditPulse report by Virtual Employee</title>
   <style>
     :root { font-family: Arial, Helvetica, sans-serif; color: #172b47; background: #f6f8fb; }
     * { box-sizing: border-box; }
@@ -20,6 +20,11 @@
     .cover-brand { position: relative; z-index: 2; display: flex; align-items: center; justify-content: flex-end; gap: 9px; color: #182434; font-size: 17px; font-weight: 800; letter-spacing: .1px; }
     .cover-mark { display: inline-grid; grid-template-columns: 12px 12px; gap: 3px; transform: rotate(-8deg); }
     .cover-mark i { display: block; height: 12px; background: #27c5bd; } .cover-mark i:nth-child(2), .cover-mark i:nth-child(3) { background: #66d9d1; }
+    .cover-ve { position: absolute; z-index: 3; top: 44px; left: 68px; }
+    .cover-ve img { display: block; width: 132px; height: auto; }
+    .cover-by { font-weight: 500; color: #596478; }
+    .ve-credit { display: flex; align-items: center; gap: 10px; margin-top: 18px; color: #64758a; font-size: 10px; }
+    .ve-credit img { width: 84px; height: auto; }
     .cover-copy { position: relative; z-index: 2; width: 48%; padding-top: 71px; }
     .cover-type { color: #596478; font-size: 15px; font-weight: 700; letter-spacing: .1px; margin: 16px 0 42px; }
     .cover-prepared { color: #596478; font-size: 16px; margin: -30px 0 44px; }
@@ -44,11 +49,12 @@
 <body>
   <main class="wrap">
     <header class="cover">
+      {% if not simple_engine %}<div class="cover-ve"><img src="{{ logo_src }}" width="132" alt="Virtual Employee"></div>{% endif %}
       <div class="cover-brand"><span class="cover-mark"><i></i><i></i><i></i><i></i></span> AuditPulse <span style="font-weight:500">| Digital growth studio</span></div>
       <div class="cover-copy">
         <h1>{{ audit.client }}</h1>
         <div class="cover-type">Your Website &amp; Digital Marketing Audit</div>
-        <p class="cover-prepared">Prepared exclusively by AuditPulse{% if version_label %} &middot; {{ version_label }}{% endif %}</p>
+        <p class="cover-prepared">Prepared exclusively by AuditPulse, a Virtual Employee product{% if version_label %} &middot; {{ version_label }}{% endif %}</p>
         <p class="cover-risk"><strong>{{ findings|length }}</strong> priority<br>actions to address.</p>
         <p class="cover-message">A clear plan for confident digital growth.</p>
         <div class="cover-chip">Explore the improvement plan &rarr;</div>
@@ -60,15 +66,15 @@
 
     <h2>Critical Issues Affecting Your Business Growth</h2>
     {% for finding in headline_findings %}
-      <section class="finding"><h3><span class="red">{{ finding.get_priority_display }}</span> {{ finding.title }}</h3><p>{{ finding.why_it_matters|default:finding.problem|default:"Evidence and recommendations are available for this finding."|truncatechars:260 }}</p><span class="finding-label">View finding &dtrif;</span></section>
+      <section class="finding"><h3><span class="red">{{ finding.get_priority_display }}</span> {{ finding.title }}</h3><p>{{ finding.why_it_matters|default:finding.problem|default:"Evidence and recommendations are available for this finding."|truncatechars:260 }}</p>{% if not simple_engine %}<span class="finding-label">View finding &dtrif;</span>{% endif %}</section>
     {% empty %}<section class="finding"><h3>No critical findings recorded</h3><p class="empty">This audit has no findings yet.</p></section>{% endfor %}
 
     <h2>Current Performance vs. 90-Day Targets</h2>
-    <div class="metric-grid">{% for metric in metric_cards %}<section class="metric-card"><p class="metric-title">{{ metric.name }}</p><div class="metric-value">{{ metric.value }}</div><p class="metric-target">{{ metric.target }}</p><span class="metric-detail">View details &dtrif;</span></section>{% endfor %}</div>
+    <div class="metric-grid">{% for metric in metric_cards %}<section class="metric-card"><p class="metric-title">{{ metric.name }}</p><div class="metric-value">{{ metric.value }}</div><p class="metric-target">{{ metric.target }}</p>{% if not simple_engine %}<span class="metric-detail">View details &dtrif;</span>{% endif %}</section>{% endfor %}</div>
 
     {% for finding in additional_findings %}
       {% if forloop.first %}<h2>Additional Findings Requiring Review</h2>{% endif %}
-      <section class="finding"><h3><span class="red">{{ finding.get_priority_display }}</span> {{ finding.title }}</h3><p>{{ finding.why_it_matters|default:finding.problem|default:"Evidence and recommendations are available for this finding."|truncatechars:260 }}</p><span class="finding-label">View finding &dtrif;</span></section>
+      <section class="finding"><h3><span class="red">{{ finding.get_priority_display }}</span> {{ finding.title }}</h3><p>{{ finding.why_it_matters|default:finding.problem|default:"Evidence and recommendations are available for this finding."|truncatechars:260 }}</p>{% if not simple_engine %}<span class="finding-label">View finding &dtrif;</span>{% endif %}</section>
     {% endfor %}
 
     <h2>Your 90-Day Improvement Roadmap</h2>
@@ -76,6 +82,7 @@
 
     <section class="cta"><h2>Find Out Which Issue Deserves Your Attention First</h2><p>Review these findings with your audit team, validate their business impact and prioritise the actions that best support {{ audit.client }}'s next growth milestone.</p><div class="cta-action">{{ audit.goal|default:"Discuss the audit findings and agree the next action plan." }}</div></section>
     <p class="foot">{% if version_label %}Version {{ version_label }} &middot; {% endif %}Prepared {{ report_date|date:"d M Y" }} by {{ owner_name }}{% if reporting_manager %} &middot; Reporting manager: {{ reporting_manager }}{% endif %}. This report reflects the AuditPulse record for {{ audit.client }}{% if version_label %} as saved in {{ version_label }}{% endif %}.</p>
+    {% if simple_engine %}<p class="foot">AuditPulse is a product of Virtual Employee &middot; virtualemployee.com</p>{% else %}<div class="ve-credit"><img src="{{ logo_src }}" width="84" alt="Virtual Employee"><span>AuditPulse is a product of Virtual Employee &middot; virtualemployee.com</span></div>{% endif %}
   </main>
 </body>
 </html>

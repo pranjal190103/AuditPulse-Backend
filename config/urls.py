@@ -1,5 +1,5 @@
 from django.contrib import admin
-from django.urls import include, path
+from django.urls import include, path, re_path
 from rest_framework.routers import DefaultRouter
 from audits.views import (
     AuditViewSet,
@@ -13,6 +13,8 @@ from audits.views import (
     health_check,
     public_report,
     public_report_evidence,
+    report_by_code,
+    report_pdf_by_code,
     shared_audit,
 )
 
@@ -33,4 +35,6 @@ urlpatterns = [
     path("api/shared-audits/<uuid:token>/report/", public_report, name="public_report"),
     path("api/shared-audits/<uuid:token>/evidence/<int:evidence_id>/", public_report_evidence, name="public_report_evidence"),
     path("api/", include(router.urls)),
+    re_path(r"^audit/(?P<code>[A-Za-z0-9]{8})/$", report_by_code, name="report_by_code"),
+    re_path(r"^audit/(?P<code>[A-Za-z0-9]{8})/pdf/$", report_pdf_by_code, name="report_pdf_by_code"),
 ]

@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model, password_validation
 from django.contrib.auth.models import update_last_login
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator, URLValidator
+from django.urls import reverse
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -208,6 +209,7 @@ class AuditSerializer(serializers.ModelSerializer):
     color = serializers.SerializerMethodField()
     module_keys = serializers.SerializerMethodField()
     shared = serializers.SerializerMethodField()
+    report_url = serializers.SerializerMethodField()
     shared_at = serializers.DateTimeField(format="%b %d, %Y, %I:%M %p", read_only=True)
     approved_by_name = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(read_only=True)
@@ -231,12 +233,12 @@ class AuditSerializer(serializers.ModelSerializer):
             "quality_checks", "delivery_data", "commercial_data", "status", "owner", "date",
             "approved_at", "approved_by_name",
             "progress", "modules", "initials", "color", "selected_modules", "module_keys",
-            "review_feedback", "shared", "shared_at",
+            "review_feedback", "shared", "shared_at", "share_code", "report_url",
             "created_at", "updated_at", "version_label",
         ]
         read_only_fields = [
             "id", "status", "owner", "date", "progress", "modules", "initials", "color",
-            "module_keys", "review_feedback", "shared", "shared_at",
+            "module_keys", "review_feedback", "shared", "shared_at", "share_code", "report_url",
             "approved_at", "approved_by_name",
             "created_at", "updated_at", "version_label",
         ]
@@ -270,6 +272,13 @@ class AuditSerializer(serializers.ModelSerializer):
 
     def get_shared(self, obj):
         return obj.share_token is not None
+
+    def get_report_url(self, obj):
+        if not obj.share_token or not obj.share_code:
+            return ""
+        path = reverse("report_by_code", kwargs={"code": obj.share_code})
+        request = self.context.get("request")
+        return request.build_absolute_uri(path) if request else path
 
     def get_approved_by_name(self, obj):
         if obj.approved_by is None:

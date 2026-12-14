@@ -929,3 +929,49 @@ class AuditWorkflowTests(APITestCase):
         self.assertTrue(all(image["ext"] == "png" for image in result["images"]))
         self.assertEqual(result["missed"], [])
         self.assertIn("Services page", result["images"][2]["caption"])
+
+    # ---- Short report links: /audit/<code>/ -------------------------------------------------
+
+    def test_share_creates_short_report_link_with_html_and_pdf(self):
+        import fitz
+
+        audit = self.make_reportable_audit()
+        self.sign_in()
+        shared = self.client.post(f"/api/audits/{audit.id}/share/", {}, format="json")
+        self.assertEqual(shared.status_code, 200)
+        code = shared.data["code"]
+        self.assertRegex(code, r"^[A-HJ-NP-Z2-9]{8}$")
+        self.assertTrue(shared.data["report_url"].endswith(f"/audit/{code}/"))
+        again = self.client.post(f"/api/audits/{audit.id}/share/", {}, format="json")
+        self.assertEqual(again.data["code"], code)  # same link every time
+        detail = self.client.get(f"/api/audits/{audit.id}/")
+        self.assertEqual(detail.data["share_code"], code)
+        self.assertTrue(detail.data["report_url"].endswith(f"/audit/{code}/"))
+
+        self.client.credentials()
+        page = self.client.get(f"/audit/{code}/")
+        self.assertEqual(page.status_code, 200)
+        html = page.content.decode()
+        self.assertIn("Quarterly report client", html)
+        self.assertIn(f"/audit/{code}/pdf/", html)
+        self.assertIn("product of Virtual Employee", html)
+        self.assertEqual(self.client.get(f"/audit/{code.lower()}/").status_code, 200)
+        self.assertEqual(self.client.get(f"/audit/{code}").status_code, 301)
+
+        pdf = self.client.get(f"/audit/{code}/pdf/")
+        self.assertEqual(pdf.status_code, 200)
+        self.assertEqual(pdf["Content-Type"], "application/pdf")
+        document = fitz.open(stream=b"".join(pdf.streaming_content), filetype="pdf")
+        text = "".join(page.get_text() for page in document)
+        self.assertIn("Virtual Employee", text)
+        self.assertTrue(document[0].get_images(), "the cover should carry the Virtual Employee logo")
+        document.close()
+
+        self.sign_in()
+        self.client.post(f"/api/audits/{audit.id}/revoke_share/", {}, format="json")
+        self.client.credentials()
+        self.assertEqual(self.client.get(f"/audit/{code}/").status_code, 404)
+        self.assertEqual(self.client.get(f"/audit/{code}/pdf/").status_code, 404)
+        self.assertEqual(self.client.get("/audit/ZZZZZZZZ/").status_code, 404)
+        audit.refresh_from_db()
+        self.assertIsNone(audit.share_code)

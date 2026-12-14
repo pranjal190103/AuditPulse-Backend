@@ -443,12 +443,17 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def share(self, request, pk=None):
         audit = self.get_object()
-        if audit.share_token is None:
-            audit.share_token = uuid4()
-            audit.shared_at = timezone.now()
-            audit.save(update_fields=["share_token", "shared_at", "updated_at"])
+        if audit.share_token is None or not audit.share_code:
+            if audit.share_token is None:
+                audit.share_token = uuid4()
+                audit.shared_at = timezone.now()
+            audit.assign_share_code()
+            audit.save(update_fields=["share_token", "shared_at", "share_code", "updated_at"])
         return Response({
             "token": audit.share_token,
+            "code": audit.share_code,
+            "report_url": request.build_absolute_uri(reverse("report_by_code", kwargs={"code": audit.share_code})),
+            "pdf_url": request.build_absolute_uri(reverse("report_pdf_by_code", kwargs={"code": audit.share_code})),
             "shared_at": audit.shared_at,
             "message": "The audit is ready for secure client sharing.",
         })
@@ -459,8 +464,9 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         if audit.share_token is None:
             return Response({"detail": "This audit does not have an active share link."}, status=status.HTTP_400_BAD_REQUEST)
         audit.share_token = None
+        audit.share_code = None
         audit.shared_at = None
-        audit.save(update_fields=["share_token", "shared_at", "updated_at"])
+        audit.save(update_fields=["share_token", "share_code", "shared_at", "updated_at"])
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=False, methods=["get"])
@@ -712,8 +718,9 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
         "owner_name": team.get("creator_name") or snapshot.get("owner_name") or "AuditPulse",
         "reporting_manager": team.get("reporting_manager", ""),
         "version_label": version_label,
+        "logo_src": REPORT_LOGO_NAME,
     }
-    html = render_to_string("audits/audit_report.html", context)
+    logo_png = report_logo_png()
     filename = f"{slugify(client) or 'client'}-audit-report{('-' + version_label.lower().replace('.', '-')) if version_label else ''}.pdf"
 
     # The browser print engine supports the modern CSS used by the supplied
@@ -729,11 +736,16 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
         shutil.which("chromium-browser") or "",
     ]
     browser = next((candidate for candidate in browser_candidates if candidate and Path(candidate).is_file()), None)
+    # The built-in engine cannot place floating elements, so it gets a simpler layout and the logo is drawn on the page.
+    context["simple_engine"] = browser is None
+    html = render_to_string("audits/audit_report.html", context)
     if browser:
         with tempfile.TemporaryDirectory(prefix="auditpulse-report-") as temp_dir:
             html_path = Path(temp_dir) / "report.html"
             pdf_path = Path(temp_dir) / "report.pdf"
             html_path.write_text(html, encoding="utf-8")
+            if logo_png:
+                (Path(temp_dir) / REPORT_LOGO_NAME).write_bytes(logo_png)
             result = subprocess.run(
                 [
                     browser,
@@ -762,7 +774,10 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
     # should install Chromium and configure AUDIT_REPORT_CHROMIUM_PATH.
     page_rect = fitz.paper_rect("a4")
     content_rect = fitz.Rect(40, 42, page_rect.width - 40, page_rect.height - 58)
-    story = fitz.Story(html=html)
+    archive = fitz.Archive()
+    if logo_png:
+        archive.add(logo_png, REPORT_LOGO_NAME)
+    story = fitz.Story(html=html, archive=archive)
     pdf_buffer = BytesIO()
     writer = fitz.DocumentWriter(pdf_buffer)
     more = 1
@@ -775,8 +790,10 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
     pdf = pdf_buffer.getvalue()
     document = fitz.open(stream=pdf, filetype="pdf")
     page_total = len(document)
-    footer_label = f"AuditPulse - {client}" + (f" - {version_label}" if version_label else "")
+    footer_label = f"AuditPulse by Virtual Employee - {client}" + (f" - {version_label}" if version_label else "")
     for page_number, page in enumerate(document, start=1):
+        if logo_png and page_number == 1:
+            page.insert_image(fitz.Rect(page_rect.width - 172, 30, page_rect.width - 40, 72), stream=logo_png, keep_proportion=True)
         page.draw_line(
             fitz.Point(40, page_rect.height - 34),
             fitz.Point(page_rect.width - 40, page_rect.height - 34),
@@ -804,6 +821,26 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
         filename=filename,
         content_type="application/pdf",
     )
+
+
+REPORT_LOGO_NAME = "ve-logo.png"
+_report_logo_cache = {}
+
+
+def report_logo_png():
+    """Virtual Employee logo as a PNG (dark text for the light PDF cover). Rendered once, then cached."""
+    if "png" not in _report_logo_cache:
+        try:
+            svg = (Path(__file__).parent / "templates" / "audits" / "ve_logo.svg").read_text(encoding="utf-8")
+            head, _, tail = svg.partition("</mask>")
+            svg = head + "</mask>" + tail.replace('fill="white"', 'fill="#1A2027"')
+            document = fitz.open(stream=svg.encode("utf-8"), filetype="svg")
+            _report_logo_cache["png"] = document[0].get_pixmap(matrix=fitz.Matrix(6, 6), alpha=True).tobytes("png")
+            document.close()
+        except Exception as error:  # the report must still build without the logo
+            logger.warning("   report: could not prepare the Virtual Employee logo: %s", error)
+            _report_logo_cache["png"] = b""
+    return _report_logo_cache["png"]
 
 
 def build_audit_report(audit):
@@ -1336,6 +1373,7 @@ def build_public_report_context(audit, request):
         "roadmap_groups": roadmap_groups,
         "kpis": kpis,
         "download_name": f"{slugify(client) or 'client'}-{slugify(audit_type) or 'audit'}-report.html",
+        "pdf_url": reverse("report_pdf_by_code", kwargs={"code": audit.share_code}) if audit.share_code else "",
     }
 
 
@@ -1353,6 +1391,40 @@ def public_report(request, token):
     response = HttpResponse(render_to_string("audits/public_report.html", context))
     response["X-Robots-Tag"] = "noindex, nofollow"
     return response
+
+
+def shared_audit_by_code(code):
+    code = (code or "").upper()
+    return Audit.objects.filter(share_code=code, share_token__isnull=False).first() if code else None
+
+
+def report_not_available():
+    return HttpResponse(
+        "<!DOCTYPE html><title>Report not available</title><p style='font-family:sans-serif;padding:40px'>"
+        "This report link is invalid or no longer active.</p>",
+        status=404,
+    )
+
+
+@require_GET
+def report_by_code(request, code):
+    """Short report link: /audit/<8-character code>/ shows the HTML report."""
+    audit = shared_audit_by_code(code)
+    if audit is None:
+        return report_not_available()
+    return public_report(request, audit.share_token)
+
+
+@require_GET
+def report_pdf_by_code(request, code):
+    """PDF of the same report (latest saved version, or the working copy if none is saved)."""
+    audit = shared_audit_by_code(code)
+    if audit is None:
+        return report_not_available()
+    latest = audit.versions.order_by("-major", "-minor").first()
+    if latest:
+        return render_report_pdf(latest.snapshot, version_label=latest.label, report_date=latest.created_at)
+    return render_report_pdf(snapshot_audit(audit), version_label="")
 
 
 @require_GET

@@ -1,9 +1,19 @@
+import secrets
+
 from django.conf import settings
 from django.db import models
 from django.core.validators import FileExtensionValidator
 
 
 ALLOWED_EVIDENCE_EXTENSIONS = ["pdf", "png", "jpg", "jpeg", "csv", "xlsx", "docx", "txt"]
+
+# Short report links look like /audit/K7MX2QPA/. No 0/O, 1/I/L so codes are easy to read out.
+SHARE_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+SHARE_CODE_LENGTH = 8
+
+
+def new_share_code():
+    return "".join(secrets.choice(SHARE_CODE_ALPHABET) for _ in range(SHARE_CODE_LENGTH))
 
 
 class Audit(models.Model):
@@ -39,6 +49,7 @@ class Audit(models.Model):
         related_name="approved_audits",
     )
     share_token = models.UUIDField(null=True, blank=True, unique=True, editable=False)
+    share_code = models.CharField(max_length=SHARE_CODE_LENGTH, null=True, blank=True, unique=True, editable=False)
     shared_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -48,6 +59,14 @@ class Audit(models.Model):
 
     def __str__(self):
         return f"{self.client} — {self.audit_type}"
+
+    def assign_share_code(self):
+        """Give the audit a unique 8-character report code (kept until the link is revoked)."""
+        while not self.share_code:
+            code = new_share_code()
+            if not Audit.objects.filter(share_code=code).exists():
+                self.share_code = code
+        return self.share_code
 
 
 class AuditModule(models.Model):
