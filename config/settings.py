@@ -126,6 +126,9 @@ STORAGES = {
 MEDIA_ROOT = Path(os.environ.get("DJANGO_MEDIA_ROOT", BASE_DIR / "media"))
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# Where the AuditPulse logo in the PDF report links to.
+AUDITPULSE_APP_URL = os.environ.get("AUDITPULSE_APP_URL", "https://auditpulse.vestaging.in/")
+
 CORS_ALLOWED_ORIGINS = [
     origin.strip() for origin in os.environ.get(
         "CORS_ALLOWED_ORIGINS",

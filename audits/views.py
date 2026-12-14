@@ -1,16 +1,10 @@
 from io import BytesIO
 import logging
 import os
-from pathlib import Path
-import shutil
 from types import SimpleNamespace
-import subprocess
-import tempfile
 import time
 from xml.sax.saxutils import escape
 from uuid import uuid4
-
-import fitz
 
 from django.conf import settings
 from django.contrib.auth.models import update_last_login
@@ -50,6 +44,8 @@ from .catalog import ENGAGEMENT_PACKAGES
 from .request_logging import mask_email
 from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 from .site_capture import CAPTURE_NOTE, CAPTURE_PREFIX, CaptureError, capture_site, is_captured_evidence
+from .pdf_report import DANGER as PDF_DANGER, build_pdf, image_reader, score_pill as pdf_score_pill
+from reportlab.lib.colors import white as PDF_WHITE
 from .serializers import (
     AuditModuleSerializer,
     AuditSerializer,
@@ -647,200 +643,168 @@ class ReportFinding(SimpleNamespace):
         return PRIORITY_LABELS.get(self.priority, str(self.priority).title())
 
 
-def render_report_pdf(snapshot, version_label="", report_date=None):
-    """Render a report from a snapshot (the live audit or a saved version).
-
-    Only the audit's own modules are included (so an SEO audit shows SEO modules
-    only) and findings are ordered Critical -> High -> Medium -> Low.
-    """
+def build_pdf_context(snapshot, version_label="", report_date=None):
+    """Everything the PDF shows, worked out from a snapshot (the live audit or a saved version)."""
     client = snapshot.get("client") or "Client"
-    report_started = time.perf_counter()
-    logger.info("   report: building PDF for %s%s", client, f" ({version_label})" if version_label else "")
-    modules = snapshot.get("modules", [])
-    scored_modules = [module for module in modules if module.get("assessment_score") is not None]
-    evidence_total = sum(len(module.get("evidence", [])) for module in modules)
+    audit_type = nice_title(snapshot.get("audit_type") or "Digital audit")
+    team = snapshot.get("team_assignments") or {}
     findings = sorted(
         (ReportFinding(**finding) for finding in snapshot.get("findings", [])),
         key=lambda finding: (PRIORITY_ORDER.get(finding.priority, 2), finding.created_at or ""),
     )
-    average_score = (
-        round(sum(module["assessment_score"] for module in scored_modules) / len(scored_modules))
-        if scored_modules else None
-    )
-    roadmap = snapshot.get("roadmap_data") or {}
-    raw_kpis = roadmap.get("kpis", [])
-    metric_cards = []
-    for kpi in raw_kpis[:4]:
-        baseline = kpi.get("baseline") or "Not set"
-        target = kpi.get("target") or "Not set"
-        unit = kpi.get("unit") or ""
-        metric_cards.append({
-            "name": kpi.get("name") or "Performance KPI",
-            "value": f"{baseline}{unit}",
-            "target": f"Target: {target}{unit}",
-        })
-    fallback_metrics = [
-        {
-            "name": "Overall audit health",
-            "value": f"{average_score}/100" if average_score is not None else "Not scored",
-            "target": "Target: improvement plan agreed",
-        },
-        {
-            "name": "Priority findings",
-            "value": str(len(findings)),
-            "target": "Target: highest-priority actions resolved",
-        },
-        {
-            "name": "Evidence captured",
-            "value": str(evidence_total),
-            "target": "Target: decisions supported by evidence",
-        },
-        {
-            "name": "Assessment coverage",
-            "value": f"{len(scored_modules)}/{len(modules)}",
-            "target": "Target: every audit module reviewed",
-        },
+    modules = snapshot.get("modules", [])
+
+    # Evidence pictures still on file (a saved version keeps the ids; deleted pictures are skipped)
+    image_ids = [item["id"] for module in modules for item in module.get("evidence", []) if item.get("is_image") and item.get("id")]
+    stored = {item.id: item for item in Evidence.objects.filter(pk__in=image_ids)} if image_ids else {}
+    readers = {}
+
+    def reader_for(evidence_id):
+        if evidence_id not in readers:
+            item = stored.get(evidence_id)
+            data = b""
+            if item is not None and is_image_attachment(item.attachment):
+                try:
+                    with item.attachment.open("rb") as handle:
+                        data = handle.read()
+                except (FileNotFoundError, OSError, ValueError):
+                    data = b""
+            readers[evidence_id] = image_reader(data) if data else None
+        return readers[evidence_id]
+
+    areas, scorecard = [], []
+    cover_image = None
+    for module in modules:
+        key = module.get("key")
+        module_findings = [finding for finding in findings if finding.module_key == key]
+        images = []
+        # Website captures first, in the order they were taken, then the team's own pictures
+        pictures = sorted(
+            (item for item in module.get("evidence", []) if item.get("is_image") and item.get("id")),
+            key=lambda item: (not str(item.get("attachment_name", "")).startswith(CAPTURE_PREFIX), item["id"]),
+        )
+        for item in pictures:
+            if not (item.get("is_image") and item.get("id")):
+                continue
+            reader = reader_for(item["id"])
+            if reader is None:
+                continue
+            images.append((reader, item.get("label", "")))
+            if cover_image is None and str(item.get("attachment_name", "")).startswith(f"{CAPTURE_PREFIX}home-desktop"):
+                cover_image = reader
+        top = module_findings[0].priority if module_findings else None
+        score = module.get("assessment_score")
+        scorecard.append({"title": module.get("title", ""), "score": score, "finding_count": len(module_findings), "top_priority": top if top in PRIORITY_ORDER else None})
+        notes = (module.get("assessment_notes") or "").strip()
+        if module_findings or notes or images:
+            areas.append({
+                "key": key,
+                "title": module.get("title", ""),
+                "score": score,
+                "notes": notes,
+                "findings": [
+                    {"priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium", "title": finding.title,
+                     "text": finding.problem or finding.impact or finding.evidence}
+                    for finding in module_findings
+                ],
+                "why": unique_texts((finding.why_it_matters for finding in module_findings), 5),
+                "actions": unique_texts((finding.recommendation for finding in module_findings), 5),
+                "images": images,
+                "best_rank": PRIORITY_ORDER.get(top, 9) if top else 9,
+            })
+    if cover_image is None:
+        website_area = next((area for area in areas if area["key"] == "website" and area["images"]), None)
+        cover_image = (website_area or next((area for area in areas if area["images"]), {"images": [(None, "")]}))["images"][0][0]
+
+    ranked = sorted((area for area in areas if area["findings"]), key=lambda area: (area["best_rank"], -len(area["findings"])))[:3]
+    opportunities = [
+        {"title": area["title"], "desc": area["findings"][0]["title"], "priority": area["findings"][0]["priority"], "count": len(area["findings"])}
+        for area in ranked
     ]
-    metric_cards.extend(fallback_metrics[:max(0, 4 - len(metric_cards))])
-    team = snapshot.get("team_assignments") or {}
-    context = {
-        "audit": {"client": client, "goal": snapshot.get("goal", ""), "audit_type": snapshot.get("audit_type", "")},
-        "modules": modules,
-        "scored_modules": scored_modules,
-        "findings": findings,
-        "average_score": average_score,
-        "roadmap_items": roadmap.get("items", []),
-        "kpis": raw_kpis,
-        "metric_cards": metric_cards,
-        "headline_findings": findings[:3],
-        "additional_findings": findings[3:],
+
+    scored = [module.get("assessment_score") for module in modules if module.get("assessment_score") is not None]
+    average = round(sum(scored) / len(scored)) if scored else None
+    urgent = sum(1 for finding in findings if finding.priority in {"critical", "high"})
+    evidence_total = sum(len(module.get("evidence", [])) for module in modules)
+    average_pill = pdf_score_pill(average)
+    stats = [
+        ("Overall score", str(average) if average is not None else "—", average_pill),
+        ("Areas reviewed", str(len(modules)), None),
+        ("Findings", str(len(findings)), None),
+        ("Critical & high", str(urgent), ("Act first", PDF_DANGER, PDF_WHITE) if urgent else None),
+        ("Evidence items", str(evidence_total), None),
+    ]
+
+    roadmap_data = snapshot.get("roadmap_data") or {}
+    groups = {}
+    for item in roadmap_data.get("items", []):
+        if item.get("title"):
+            groups.setdefault(item.get("phase") or "Next steps", []).append(item)
+    ordered = [phase for phase in PHASE_ORDER if phase in groups] + [phase for phase in groups if phase not in PHASE_ORDER]
+    roadmap = []
+    for phase in ordered:
+        items = groups[phase]
+        heading, title = PHASE_TITLES.get(phase, (phase, "Next Steps"))
+        ranks = [PRIORITY_ORDER[item.get("priority")] for item in items if item.get("priority") in PRIORITY_ORDER]
+        best = next((key for key, value in PRIORITY_ORDER.items() if ranks and value == min(ranks)), None)
+        roadmap.append({
+            "heading": heading, "title": title, "priority": best,
+            "items": [item.get("title", "") for item in items[:8]], "more": max(0, len(items) - 8),
+            "owners": unique_texts((item.get("owner") for item in items), 3),
+        })
+    kpis = [
+        (kpi.get("name") or "KPI", f"{kpi.get('baseline') or '—'}{kpi.get('unit') or ''}", f"{kpi.get('target') or '—'}{kpi.get('unit') or ''}")
+        for kpi in roadmap_data.get("kpis", [])[:8]
+    ]
+
+    website = (snapshot.get("website_url") or "").strip()
+    if not website.startswith(("http://", "https://")):
+        website = ""
+    domain = website.split("//", 1)[-1].split("/", 1)[0].removeprefix("www.") if website else ""
+    include_summary = bool((snapshot.get("delivery_data") or {}).get("include_summary"))
+    summary_modules = [{"title": area["title"], "finding_count": len(area["findings"]), "best_rank": area["best_rank"]} for area in areas]
+    summary = build_report_summary(client, audit_type, summary_modules or modules, findings, average) if include_summary and modules else ""
+
+    return {
+        "client": client,
+        "audit_type": audit_type,
+        "cover_sub": " • ".join(module.get("title", "") for module in modules[:4]) + (" • more" if len(modules) > 4 else ""),
+        "website": website,
+        "domain": domain,
+        "initials": "".join(word[:1] for word in client.split()[:2]).upper() or "AP",
+        "goal": (snapshot.get("goal") or "").strip(),
+        "summary": summary,
         "report_date": timezone.localtime(report_date or timezone.now()),
+        "version_label": version_label,
+        "creator": team.get("creator_name") or snapshot.get("owner_name") or "",
+        "manager": team.get("reporting_manager", ""),
         "owner_name": team.get("creator_name") or snapshot.get("owner_name") or "AuditPulse",
         "reporting_manager": team.get("reporting_manager", ""),
-        "version_label": version_label,
-        "logo_src": REPORT_LOGO_NAME,
+        "findings": findings,
+        "cover_image": cover_image,
+        "opportunities": opportunities,
+        "areas": areas,
+        "stats": stats,
+        "scorecard": scorecard,
+        "roadmap": roadmap,
+        "kpis": kpis,
+        "app_url": getattr(settings, "AUDITPULSE_APP_URL", "https://auditpulse.vestaging.in/"),
+        "ve_url": "https://www.virtualemployee.com/",
     }
-    logo_png = report_logo_png()
-    filename = f"{slugify(client) or 'client'}-audit-report{('-' + version_label.lower().replace('.', '-')) if version_label else ''}.pdf"
-
-    # The browser print engine supports the modern CSS used by the supplied
-    # reference (grid, gradients, print colours and page-break rules).
-    browser_candidates = [
-        os.environ.get("AUDIT_REPORT_CHROMIUM_PATH", ""),
-        r"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        r"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-        r"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-        r"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-        shutil.which("google-chrome") or "",
-        shutil.which("chromium") or "",
-        shutil.which("chromium-browser") or "",
-    ]
-    browser = next((candidate for candidate in browser_candidates if candidate and Path(candidate).is_file()), None)
-    # The built-in engine cannot place floating elements, so it gets a simpler layout and the logo is drawn on the page.
-    context["simple_engine"] = browser is None
-    html = render_to_string("audits/audit_report.html", context)
-    if browser:
-        with tempfile.TemporaryDirectory(prefix="auditpulse-report-") as temp_dir:
-            html_path = Path(temp_dir) / "report.html"
-            pdf_path = Path(temp_dir) / "report.pdf"
-            html_path.write_text(html, encoding="utf-8")
-            if logo_png:
-                (Path(temp_dir) / REPORT_LOGO_NAME).write_bytes(logo_png)
-            result = subprocess.run(
-                [
-                    browser,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-sandbox",
-                    "--print-to-pdf-no-header",
-                    f"--print-to-pdf={pdf_path}",
-                    html_path.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=90,
-                check=False,
-            )
-            if result.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 1024:
-                logger.info("   report: PDF ready via browser engine in %.0f ms", (time.perf_counter() - report_started) * 1000)
-                return FileResponse(
-                    BytesIO(pdf_path.read_bytes()),
-                    as_attachment=True,
-                    filename=filename,
-                    content_type="application/pdf",
-                )
-
-    # Compatibility fallback for environments without Chromium. Production
-    # should install Chromium and configure AUDIT_REPORT_CHROMIUM_PATH.
-    page_rect = fitz.paper_rect("a4")
-    content_rect = fitz.Rect(40, 42, page_rect.width - 40, page_rect.height - 58)
-    archive = fitz.Archive()
-    if logo_png:
-        archive.add(logo_png, REPORT_LOGO_NAME)
-    story = fitz.Story(html=html, archive=archive)
-    pdf_buffer = BytesIO()
-    writer = fitz.DocumentWriter(pdf_buffer)
-    more = 1
-    while more:
-        device = writer.begin_page(page_rect)
-        more, _ = story.place(content_rect)
-        story.draw(device)
-        writer.end_page()
-    writer.close()
-    pdf = pdf_buffer.getvalue()
-    document = fitz.open(stream=pdf, filetype="pdf")
-    page_total = len(document)
-    footer_label = f"AuditPulse by Virtual Employee - {client}" + (f" - {version_label}" if version_label else "")
-    for page_number, page in enumerate(document, start=1):
-        if logo_png and page_number == 1:
-            page.insert_image(fitz.Rect(page_rect.width - 172, 30, page_rect.width - 40, 72), stream=logo_png, keep_proportion=True)
-        page.draw_line(
-            fitz.Point(40, page_rect.height - 34),
-            fitz.Point(page_rect.width - 40, page_rect.height - 34),
-            color=(0.87, 0.89, 0.92),
-            width=0.5,
-        )
-        page.insert_text(
-            fitz.Point(40, page_rect.height - 20),
-            footer_label,
-            fontsize=7,
-            color=(0.41, 0.46, 0.54),
-        )
-        page.insert_text(
-            fitz.Point(page_rect.width - 92, page_rect.height - 20),
-            f"Page {page_number} of {page_total}",
-            fontsize=7,
-            color=(0.41, 0.46, 0.54),
-        )
-    pdf = document.tobytes(garbage=4, deflate=True)
-    document.close()
-    logger.info("   report: PDF ready via built-in engine in %.0f ms (%d pages)", (time.perf_counter() - report_started) * 1000, page_total)
-    return FileResponse(
-        BytesIO(pdf),
-        as_attachment=True,
-        filename=filename,
-        content_type="application/pdf",
-    )
 
 
-REPORT_LOGO_NAME = "ve-logo.png"
-_report_logo_cache = {}
+def render_report_pdf(snapshot, version_label="", report_date=None):
+    """The PDF report, laid out like the HTML client report (A4 landscape, no browser needed).
 
-
-def report_logo_png():
-    """Virtual Employee logo as a PNG (dark text for the light PDF cover). Rendered once, then cached."""
-    if "png" not in _report_logo_cache:
-        try:
-            svg = (Path(__file__).parent / "templates" / "audits" / "ve_logo.svg").read_text(encoding="utf-8")
-            head, _, tail = svg.partition("</mask>")
-            svg = head + "</mask>" + tail.replace('fill="white"', 'fill="#1A2027"')
-            document = fitz.open(stream=svg.encode("utf-8"), filetype="svg")
-            _report_logo_cache["png"] = document[0].get_pixmap(matrix=fitz.Matrix(6, 6), alpha=True).tobytes("png")
-            document.close()
-        except Exception as error:  # the report must still build without the logo
-            logger.warning("   report: could not prepare the Virtual Employee logo: %s", error)
-            _report_logo_cache["png"] = b""
-    return _report_logo_cache["png"]
+    Only the audit's own modules are included and findings are ordered Critical -> High -> Medium -> Low.
+    """
+    started = time.perf_counter()
+    context = build_pdf_context(snapshot, version_label, report_date)
+    logger.info("   report: building PDF for %s%s", context["client"], f" ({version_label})" if version_label else "")
+    pdf = build_pdf(context)
+    filename = f"{slugify(context['client']) or 'client'}-audit-report{('-' + version_label.lower().replace('.', '-')) if version_label else ''}.pdf"
+    logger.info("   report: PDF ready in %.0f ms (%d KB)", (time.perf_counter() - started) * 1000, len(pdf) // 1024)
+    return FileResponse(BytesIO(pdf), as_attachment=True, filename=filename, content_type="application/pdf")
 
 
 def build_audit_report(audit):

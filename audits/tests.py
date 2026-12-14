@@ -600,25 +600,58 @@ class AuditWorkflowTests(APITestCase):
         self.assertTrue(b"".join(report.streaming_content).startswith(b"%PDF-"))
 
     def test_report_findings_are_ordered_by_priority(self):
-        from .views import render_report_pdf, snapshot_audit
-        import audits.views as views
+        from .views import build_pdf_context, snapshot_audit
 
         audit = self.make_reportable_audit()
-        captured = {}
-        original = views.render_to_string
+        context = build_pdf_context(snapshot_audit(audit))
+        self.assertEqual([finding.title for finding in context["findings"]], ["Critical item", "High item", "Medium item", "Low item"])
+        self.assertEqual([finding["title"] for finding in context["areas"][0]["findings"]], ["Critical item", "High item", "Medium item", "Low item"])
+        self.assertEqual(context["reporting_manager"], "Sam Manager")
+        self.assertEqual(context["owner_name"], "Ariana James")
 
-        def capture(template, context):
-            captured.update(context)
-            return original(template, context)
+    def test_pdf_report_has_links_pictures_and_survives_long_text(self):
+        import base64
+        import io
+        import fitz
+        from PIL import Image as PILImage
+        from .views import render_report_pdf, snapshot_audit
 
-        views.render_to_string = capture
-        try:
-            render_report_pdf(snapshot_audit(audit))
-        finally:
-            views.render_to_string = original
-        self.assertEqual([finding.title for finding in captured["findings"]], ["Critical item", "High item", "Medium item", "Low item"])
-        self.assertEqual(captured["reporting_manager"], "Sam Manager")
-        self.assertEqual(captured["owner_name"], "Ariana James")
+        buffer = io.BytesIO()
+        PILImage.new("RGB", (2400, 1600), (30, 120, 130)).save(buffer, "JPEG")
+        jpg = buffer.getvalue()
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.website_url = "https://www.example.com"
+            audit.delivery_data = {"include_summary": True}
+            audit.roadmap_data = {"items": [{"title": f"Action {n}", "phase": "Days 1–30", "priority": "high"} for n in range(12)],
+                                  "kpis": [{"name": "Leads", "baseline": "10", "target": "20", "unit": ""}]}
+            audit.save()
+            module = audit.modules.get(key="seo")
+            Evidence.objects.create(audit=audit, module=module, label="Homepage", added_by=self.owner,
+                                    attachment=SimpleUploadedFile("site-capture-home-desktop.jpg", jpg, content_type="image/jpeg"))
+            for n in range(9):
+                Finding.objects.create(audit=audit, module=module, title=f"Long <finding> & {n}", evidence="e", impact="i",
+                                       problem="Very long text " * 400, why_it_matters="w " * 200, recommendation=f"Do <b>thing</b> {n}", priority="high")
+            response = render_report_pdf(snapshot_audit(audit), version_label="V1.0")
+            document = fitz.open(stream=b"".join(response.streaming_content), filetype="pdf")
+            text = "".join(page.get_text() for page in document)
+            links = {link.get("uri") for page in document for link in page.get_links()}
+            self.assertIn("https://www.virtualemployee.com/", links)
+            self.assertIn("https://auditpulse.vestaging.in/", links)
+            self.assertIn("https://www.example.com", links)
+            self.assertIn("Long <finding> & 0", text)
+            self.assertIn("What Does This Mean?", text)
+            self.assertIn("+ 4 more", text)
+            self.assertTrue(document[0].get_images(), "cover shows the captured homepage and the logo")
+            self.assertLess(len(document.tobytes()), 3_000_000)
+            document.close()
+
+    def test_pdf_report_for_an_empty_audit(self):
+        from .views import render_report_pdf, snapshot_audit
+
+        audit = Audit.objects.create(client="Empty Co", owner=self.owner)
+        response = render_report_pdf(snapshot_audit(audit))
+        self.assertTrue(b"".join(response.streaming_content).startswith(b"%PDF-"))
 
     def test_versions_are_numbered_frozen_and_downloadable(self):
         audit = self.make_reportable_audit()
