@@ -753,3 +753,179 @@ class AuditWorkflowTests(APITestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("Empty Co", page.content.decode())
 
+    # ---- Website image capture -------------------------------------------------------------
+
+    def fake_capture(self, label="v1"):
+        jpg = b"\xff\xd8\xff\xe0" + label.encode() * 10
+        return {
+            "site": {"url": "https://www.example.com/", "reachable": True},
+            "images": [
+                {"slot": "home-desktop", "caption": "example.com · Homepage (desktop)", "source_url": "https://www.example.com/", "body": jpg, "ext": "jpg"},
+                {"slot": "home-mobile", "caption": "example.com · Homepage (mobile)", "source_url": "https://www.example.com/", "body": jpg, "ext": "jpg"},
+            ],
+            "missed": ["example.com · About page"],
+        }
+
+    def test_capture_images_saves_evidence_replaces_old_and_feeds_public_report(self):
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.website_url = "https://www.example.com"
+            audit.share_token = uuid4()
+            audit.save()
+            website = AuditModule.objects.create(audit=audit, key="website", title="Website experience", category="OWNED CHANNELS")
+            self.sign_in()
+            saved = self.client.post(f"/api/audits/{audit.id}/versions/", {"note": "Before capture"}, format="json")
+            self.assertEqual(saved.status_code, 201)
+
+            with patch("audits.views.capture_site", return_value=self.fake_capture("v1")):
+                first = self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            self.assertEqual(first.status_code, 201)
+            self.assertEqual(first.data["captured"], 2)
+            self.assertIn("About page", first.data["message"])
+            self.assertEqual(first.data["evidence_counts"], {"website": 2})
+            first_items = list(Evidence.objects.filter(audit=audit))
+            self.assertTrue(all(item.module_id == website.id for item in first_items))
+            self.assertTrue(all(os.path.basename(item.attachment.name).startswith("site-capture-") for item in first_items))
+            first_paths = [item.attachment.path for item in first_items]
+
+            with self.captureOnCommitCallbacks(execute=True):
+                with patch("audits.views.capture_site", return_value=self.fake_capture("v2")):
+                    second = self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            self.assertEqual(second.status_code, 201)
+            self.assertEqual(Evidence.objects.filter(audit=audit).count(), 2)
+            self.assertTrue(all(not os.path.exists(path) for path in first_paths))
+            new_ids = sorted(Evidence.objects.filter(audit=audit).values_list("id", flat=True))
+
+            self.client.force_authenticate(user=None)
+            self.client.credentials()
+            html = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+            self.assertIn("V1.0", html)  # the version was saved before the capture, images still show
+            for evidence_id in new_ids:
+                self.assertIn(f"/api/shared-audits/{audit.share_token}/evidence/{evidence_id}/", html)
+            self.assertNotIn("s.wordpress.com/mshots", html)
+            served = self.client.get(f"/api/shared-audits/{audit.share_token}/evidence/{new_ids[0]}/")
+            self.assertEqual(served.status_code, 200)
+            self.assertTrue(b"".join(served.streaming_content).startswith(b"\xff\xd8\xff"))
+            served.close()
+
+    def test_capture_images_without_website_module_goes_to_overview(self):
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.website_url = "https://www.example.com"
+            audit.share_token = uuid4()
+            audit.save()
+            self.sign_in()
+            with patch("audits.views.capture_site", return_value=self.fake_capture()):
+                response = self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.data["evidence_counts"], {"seo": 2})
+            html = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+            first_id = Evidence.objects.filter(audit=audit).order_by("id").first().id
+            self.assertIn(f"/evidence/{first_id}/", html)
+            self.assertNotIn("s.wordpress.com/mshots", html)
+            self.assertIn("Homepage (desktop)", html)
+
+    def test_capture_images_errors_keep_existing_images(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            self.sign_in()
+            missing = self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            self.assertEqual(missing.status_code, 400)
+            self.assertIn("website is missing", missing.data["detail"])
+
+            audit.website_url = "https://www.example.com"
+            audit.save()
+            with patch("audits.views.capture_site", return_value=self.fake_capture()):
+                self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            empty = {"site": {"url": "https://www.example.com/", "reachable": False}, "images": [], "missed": []}
+            with patch("audits.views.capture_site", return_value=empty):
+                failed = self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json")
+            self.assertEqual(failed.status_code, 400)
+            self.assertIn("could not be opened", failed.data["detail"])
+            self.assertEqual(Evidence.objects.filter(audit=audit).count(), 2)
+
+            other = Audit.objects.create(client="Not mine", owner=self.other_user, website_url="https://example.org")
+            AuditModule.objects.create(audit=other, key="website", title="Website", category="OWNED CHANNELS")
+            self.assertEqual(self.client.post(f"/api/audits/{other.id}/capture-images/", {}, format="json").status_code, 404)
+
+    def test_site_capture_refuses_private_addresses(self):
+        from .site_capture import CaptureError, capture_site
+
+        for address in ("http://127.0.0.1/", "http://10.0.0.5/", "http://169.254.169.254/latest", "", "not a site"):
+            with self.subTest(address=address):
+                with self.assertRaises(CaptureError):
+                    capture_site(address)
+
+    def test_site_capture_reads_pages_and_retries_screenshots(self):
+        import base64
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from unittest.mock import patch
+
+        from . import site_capture
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        ) + b"\0" * 5000
+        calls = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, body, content_type, code=200):
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                port = self.server.server_address[1]
+                if self.path == "/":
+                    html = (
+                        f"<html><head><title>Acme | Home</title><meta property='og:image' content='/og.webp'></head><body>"
+                        f"<a href='/services'>Services</a><a href='/login'>Login</a><a href='/about-us'>About</a>"
+                        f"<a href='https://other.example/x'>x</a></body></html>"
+                    )
+                    self.send(html.encode(), "text/html; charset=utf-8")
+                elif self.path == "/og.webp":
+                    self.send(b"RIFF....WEBP", "image/webp")
+                elif self.path.startswith("/mshots/"):
+                    calls[self.path] = calls.get(self.path, 0) + 1
+                    if calls[self.path] == 1:
+                        self.send_response(307)
+                        self.send_header("Location", f"http://127.0.0.1:{port}/default")
+                        self.end_headers()
+                    else:
+                        self.send(png, "image/png")
+                elif self.path == "/default":
+                    self.send(b"GIF89a", "image/gif")
+                else:
+                    self.send(b"not found", "text/plain", 404)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with override_settings(
+                SITE_CAPTURE_ALLOW_PRIVATE=True, SITE_CAPTURE_MSHOTS_BASE=f"{base}/mshots/", SITE_CAPTURE_DEADLINE=30,
+            ), patch.object(site_capture, "MSHOTS_WAITS", [0, 0, 0]):
+                result = site_capture.capture_site(base + "/")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(result["site"]["pages"], [f"{base}/services", f"{base}/about-us"])
+        self.assertEqual([image["slot"] for image in result["images"]], ["home-desktop", "home-mobile", "page-1", "page-2"])
+        self.assertTrue(all(image["ext"] == "png" for image in result["images"]))
+        self.assertEqual(result["missed"], [])
+        self.assertIn("Services page", result["images"][2]["caption"])

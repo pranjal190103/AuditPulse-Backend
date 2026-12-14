@@ -14,6 +14,7 @@ import fitz
 
 from django.conf import settings
 from django.contrib.auth.models import update_last_login
+from django.core.files.base import ContentFile
 from django.db import IntegrityError, transaction
 from django.http import FileResponse, Http404, HttpResponse
 from django.template.loader import render_to_string
@@ -48,6 +49,7 @@ from reportlab.platypus import (
 from .catalog import ENGAGEMENT_PACKAGES
 from .request_logging import mask_email
 from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
+from .site_capture import CAPTURE_NOTE, CAPTURE_PREFIX, CaptureError, capture_site, is_captured_evidence
 from .serializers import (
     AuditModuleSerializer,
     AuditSerializer,
@@ -362,6 +364,63 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         if version is None:
             return Response({"detail": "This audit version does not exist."}, status=status.HTTP_404_NOT_FOUND)
         return render_report_pdf(version.snapshot, version_label=version.label, report_date=version.created_at)
+
+    @action(detail=True, methods=["post"], url_path="capture-images")
+    def capture_images(self, request, pk=None):
+        """Screenshot the client's website and save the images as evidence (replaces the previous capture)."""
+        audit = self.get_object()
+        module = audit.modules.filter(key="website").first() or audit.modules.order_by("id").first()
+        if module is None:
+            return Response({"detail": "This audit has no modules to attach images to."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            result = capture_site(audit.website_url)
+        except CaptureError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        if not result["images"]:
+            reason = (
+                "The website could not be opened from our server."
+                if not result["site"]["reachable"]
+                else "The screenshot service did not respond in time."
+            )
+            return Response(
+                {"detail": f"Could not capture images. {reason} Try again in a minute, or upload images as evidence."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            old = [item for item in audit.evidence.exclude(attachment="") if is_captured_evidence(item)]
+            for item in old:
+                storage, name = item.attachment.storage, item.attachment.name
+                item.delete()
+                transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
+            for image in result["images"]:
+                evidence = Evidence(
+                    audit=audit,
+                    module=module,
+                    label=image["caption"][:180],
+                    source_url=image["source_url"][:1000],
+                    notes=CAPTURE_NOTE,
+                    added_by=request.user,
+                )
+                evidence.attachment.save(f"{CAPTURE_PREFIX}{image['slot']}.{image['ext']}", ContentFile(image["body"]), save=False)
+                evidence.save()
+        logger.info("   capture: saved %s image(s) for %s, replaced %s", len(result["images"]), audit.client, len(old))
+
+        evidence = audit.evidence.select_related("module", "added_by").all()
+        counts = {}
+        for item in evidence:
+            counts[item.module.key] = counts.get(item.module.key, 0) + 1
+        saved = len(result["images"])
+        message = f"Captured {saved} website image{'s' if saved != 1 else ''}."
+        if result["missed"]:
+            message += f" Not ready in time: {', '.join(caption.split(' · ', 1)[-1] for caption in result['missed'])}."
+        return Response({
+            "captured": saved,
+            "missed": result["missed"],
+            "message": message,
+            "evidence": EvidenceSerializer(evidence, many=True, context={"request": request}).data,
+            "evidence_counts": counts,
+        }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"])
     def request_changes(self, request, pk=None):
@@ -1100,9 +1159,11 @@ def build_public_report_context(audit, request):
     audit_type = nice_title(snapshot.get("audit_type") or audit.audit_type or "Digital audit")
     team = snapshot.get("team_assignments") or {}
 
-    live_images = {}
+    live_images, captured = {}, []
     for item in audit.evidence.select_related("module").all():
-        if is_image_attachment(item.attachment):
+        if is_captured_evidence(item):
+            captured.append(item)  # website capture: always the latest images, shown in the website area
+        elif is_image_attachment(item.attachment):
             live_images.setdefault(item.module.key, []).append(item)
     live_ids = {item.id for items in live_images.values() for item in items}
 
@@ -1217,11 +1278,19 @@ def build_public_report_context(audit, request):
         website = ""
     domain = website.split("//", 1)[-1].split("/", 1)[0] if website else ""
 
-    # Automatic screenshots of the client's website (no upload needed). Uploaded images always come first.
-    auto_images = [
-        {"url": mshots_url(website, 1280, 960), "caption": f"{domain} · desktop", "auto": True},
-        {"url": mshots_url(website, 390, 844, 390, 844), "caption": f"{domain} · mobile", "auto": True},
-    ] if website else []
+    # Website images: the saved capture if there is one, otherwise live mShots links. Uploaded images come first.
+    if captured:
+        auto_images = [
+            {"url": evidence_url(item.id), "caption": item.label, "captured": True}
+            for item in sorted(captured, key=lambda item: item.id)
+        ]
+    elif website:
+        auto_images = [
+            {"url": mshots_url(website, 1280, 960), "caption": f"{domain} · desktop", "auto": True},
+            {"url": mshots_url(website, 390, 844, 390, 844), "caption": f"{domain} · mobile", "auto": True},
+        ]
+    else:
+        auto_images = []
     website_module = next((module for module in modules if module["key"] == "website"), None)
     overview_images = []
     if website_module is not None:
@@ -1234,7 +1303,10 @@ def build_public_report_context(audit, request):
     else:
         overview_images = auto_images
 
-    uploaded_website = next((image for image in (website_module or {}).get("images", []) if not image.get("auto")), None)
+    uploaded_website = next(
+        (image for image in (website_module or {}).get("images", []) if not image.get("auto") and not image.get("captured")),
+        None,
+    )
     cover_image = uploaded_website or (auto_images[0] if auto_images else None)
     if cover_image is None:
         cover_image = next((module["images"][0] for module in modules if module["images"]), None)
