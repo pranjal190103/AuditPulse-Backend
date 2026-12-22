@@ -1,3 +1,4 @@
+from datetime import date
 import os
 
 from django.contrib.auth import get_user_model, password_validation
@@ -9,7 +10,7 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .catalog import ENGAGEMENT_PACKAGES, MODULE_CATALOG
+from .catalog import ENGAGEMENT_PACKAGES, MODULE_CATALOG, RESEARCH_FIELDS
 from .models import ALLOWED_EVIDENCE_EXTENSIONS, Audit, AuditModule, AuditVersion, Evidence, Finding
 
 
@@ -101,7 +102,8 @@ class AuditModuleSerializer(serializers.ModelSerializer):
         model = AuditModule
         fields = [
             "id", "key", "title", "category", "required", "status", "evidence_note",
-            "assessment_score", "assessment_notes", "benchmark_notes", "evidence_count", "position",
+            "assessment_score", "assessment_notes", "benchmark_notes", "not_covered", "not_covered_reason",
+            "evidence_count", "position",
         ]
         read_only_fields = ["id", "key", "title", "category", "required", "position"]
 
@@ -111,6 +113,13 @@ class AuditModuleSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        not_covered = attrs.get("not_covered", getattr(self.instance, "not_covered", False))
+        if not_covered:
+            reason = str(attrs.get("not_covered_reason", getattr(self.instance, "not_covered_reason", "")) or "").strip()
+            if not reason:
+                raise serializers.ValidationError({"not_covered_reason": "Add a one-line reason why this area was not covered."})
+            attrs["not_covered_reason"] = reason
+            attrs["assessment_score"] = None  # an area that wasn't covered has no score
         status = attrs.get("status", getattr(self.instance, "status", None))
         if status == AuditModule.Status.COMPLETE:
             evidence = self.instance.evidence if self.instance is not None else None
@@ -221,6 +230,8 @@ class AuditSerializer(serializers.ModelSerializer):
     team_assignments = serializers.JSONField(required=False)
     client_assets = serializers.JSONField(required=False)
     roadmap_data = serializers.JSONField(required=False)
+    scope_data = serializers.JSONField(required=False)
+    research_data = serializers.JSONField(required=False)
     quality_checks = serializers.JSONField(required=False, read_only=True)
     delivery_data = serializers.JSONField(required=False)
     commercial_data = serializers.JSONField(required=False)
@@ -229,7 +240,7 @@ class AuditSerializer(serializers.ModelSerializer):
         model = Audit
         fields = [
             "id", "client", "type", "goal", "contact_email", "website_url", "industry",
-            "audit_category", "team_assignments", "client_assets", "roadmap_data",
+            "audit_category", "team_assignments", "client_assets", "roadmap_data", "scope_data", "research_data",
             "quality_checks", "delivery_data", "commercial_data", "status", "owner", "date",
             "approved_at", "approved_by_name",
             "progress", "modules", "initials", "color", "selected_modules", "module_keys",
@@ -334,6 +345,59 @@ class AuditSerializer(serializers.ModelSerializer):
                 except ValidationError as error:
                     raise serializers.ValidationError("Client asset URLs must use HTTP or HTTPS.") from error
         return value
+
+    def validate_scope_data(self, value):
+        """Scope & Method. All three parts are required whenever the scope is saved."""
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Scope & Method must be an object.")
+        markets = str(value.get("target_markets") or "").strip()[:300]
+        tools = value.get("tools_used") or []
+        if not isinstance(tools, list):
+            raise serializers.ValidationError("Tools used must be a list.")
+        tools = [str(tool).strip()[:60] for tool in tools if str(tool).strip()][:15]
+        other = str(value.get("tools_other") or "").strip()[:200]
+        dates = {}
+        for key in ("date_from", "date_to"):
+            raw = str(value.get(key) or "").strip()
+            try:
+                dates[key] = date.fromisoformat(raw) if raw else None
+            except ValueError as error:
+                raise serializers.ValidationError("Dates must look like 2026-12-01.") from error
+        missing = [label for label, ok in (("target markets", markets), ("tools used", tools or other),
+                                           ("date range", dates["date_from"] and dates["date_to"])) if not ok]
+        if missing:
+            raise serializers.ValidationError(f"Scope & Method: add the {', '.join(missing)}.")
+        if dates["date_from"] > dates["date_to"]:
+            raise serializers.ValidationError("Scope & Method: the start date must be before the end date.")
+        return {"target_markets": markets, "tools_used": tools, "tools_other": other,
+                "date_from": dates["date_from"].isoformat(), "date_to": dates["date_to"].isoformat()}
+
+    def validate_research_data(self, value):
+        """Optional crawl, backlink and keyword figures. Everything is text so '1,240' or 'n/a' are fine."""
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Optional data must be an object.")
+
+        def text(raw, limit=300):
+            return str(raw or "").strip()[:limit]
+
+        clean = {}
+        for section, keys in RESEARCH_FIELDS.items():
+            data = value.get(section) or {}
+            if not isinstance(data, dict):
+                raise serializers.ValidationError(f"{section.title()} must be an object.")
+            clean[section] = {key: text(data.get(key), 600 if key == "notes" else 300) for key in keys}
+        keywords = value.get("keywords") or {}
+        if not isinstance(keywords, dict):
+            raise serializers.ValidationError("Keywords must be an object.")
+        rows = {}
+        for name, keys in (("movers", ("item", "before", "after", "metric")), ("rankings", ("keyword", "position", "page"))):
+            items = keywords.get(name) or []
+            if not isinstance(items, list):
+                raise serializers.ValidationError(f"Keyword {name} must be a list.")
+            rows[name] = [{key: text(item.get(key), 200) for key in keys} for item in items[:25]
+                          if isinstance(item, dict) and text(item.get(keys[0]))]
+        clean["keywords"] = {**rows, "notes": text(keywords.get("notes"), 600)}
+        return clean
 
     def validate_roadmap_data(self, value):
         if not isinstance(value, dict):

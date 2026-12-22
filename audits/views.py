@@ -1,3 +1,4 @@
+from datetime import date
 from io import BytesIO
 import logging
 import os
@@ -588,6 +589,8 @@ def snapshot_audit(audit):
         "team_assignments": audit.team_assignments or {},
         "client_assets": audit.client_assets or [],
         "roadmap_data": audit.roadmap_data or {},
+        "scope_data": audit.scope_data or {},
+        "research_data": audit.research_data or {},
         "delivery_data": audit.delivery_data or {},
         "commercial_data": audit.commercial_data or {},
         "owner_name": display_name(audit.owner),
@@ -602,6 +605,8 @@ def snapshot_audit(audit):
                 "assessment_score": module.assessment_score,
                 "assessment_notes": module.assessment_notes,
                 "benchmark_notes": module.benchmark_notes,
+                "not_covered": module.not_covered,
+                "not_covered_reason": module.not_covered_reason,
                 "evidence": [
                     {
                         "id": item.id,
@@ -672,12 +677,24 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
             readers[evidence_id] = image_reader(data) if data else None
         return readers[evidence_id]
 
-    areas, scorecard = [], []
+    areas, scorecard, not_covered = [], [], []
     cover_image = None
     screenshot_total = 0
+    covered_modules = []
     for module in modules:
         key = module.get("key")
         module_findings = [finding for finding in findings if finding.module_key == key]
+        notes = (module.get("assessment_notes") or "").strip()
+        # Not covered: marked so by the auditor, or nothing at all was recorded for it.
+        # Such areas appear only in the scorecard, and stay off the cover, the overall score and the areas count.
+        empty = module.get("assessment_score") is None and not module_findings and not notes and not module.get("evidence")
+        if module.get("not_covered") or empty:
+            reason = (module.get("not_covered_reason") or "").strip() if module.get("not_covered") else ""
+            not_covered.append({"title": module.get("title", ""), "reason": reason})
+            scorecard.append({"title": module.get("title", ""), "score": None, "finding_count": 0, "top_priority": None,
+                              "not_covered": True, "reason": reason})
+            continue
+        covered_modules.append(module)
         images = []
         # Website captures first, in the order they were taken, then the team's own pictures
         pictures = sorted(
@@ -693,32 +710,31 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
                 cover_image = reader
         top = module_findings[0].priority if module_findings else None
         score = module.get("assessment_score")
-        scorecard.append({"title": module.get("title", ""), "score": score, "finding_count": len(module_findings), "top_priority": top if top in PRIORITY_ORDER else None})
-        notes = (module.get("assessment_notes") or "").strip()
+        scorecard.append({"title": module.get("title", ""), "score": score, "finding_count": len(module_findings),
+                          "top_priority": top if top in PRIORITY_ORDER else None, "not_covered": False, "reason": ""})
         benchmark = (module.get("benchmark_notes") or "").strip()
-        if module_findings or notes or images:
-            screenshot_total += len(images)
-            areas.append({
-                "key": key,
-                "title": module.get("title", ""),
-                "score": score,
-                "notes": notes,
-                "benchmark": benchmark,
-                "findings": [
-                    {
-                        "priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium",
-                        "title": finding.title,
-                        "problem": (finding.problem or "").strip(),
-                        "evidence": (finding.evidence or "").strip(),
-                        "impact": (finding.impact or "").strip(),
-                        "why": (finding.why_it_matters or "").strip(),
-                        "action": (finding.recommendation or "").strip(),
-                    }
-                    for finding in module_findings
-                ],
-                "images": images,
-                "best_rank": PRIORITY_ORDER.get(top, 9) if top else 9,
-            })
+        screenshot_total += len(images)
+        areas.append({
+            "key": key,
+            "title": module.get("title", ""),
+            "score": score,
+            "notes": notes,
+            "benchmark": benchmark,
+            "findings": [
+                {
+                    "priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium",
+                    "title": finding.title,
+                    "problem": (finding.problem or "").strip(),
+                    "evidence": (finding.evidence or "").strip(),
+                    "impact": (finding.impact or "").strip(),
+                    "why": (finding.why_it_matters or "").strip(),
+                    "action": (finding.recommendation or "").strip(),
+                }
+                for finding in module_findings
+            ],
+            "images": images,
+            "best_rank": PRIORITY_ORDER.get(top, 9) if top else 9,
+        })
 
     # Top opportunities: the 3 areas with the most urgent findings, with the real priority mix
     ranked = sorted((area for area in areas if area["findings"]), key=lambda area: (area["best_rank"], -len(area["findings"])))[:3]
@@ -732,14 +748,15 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
         opportunities.append({"title": area["title"], "desc": area["findings"][0]["title"], "priority": area["findings"][0]["priority"],
                               "count": len(area["findings"]), "mix": " · ".join(mix)})
 
-    scored = [module.get("assessment_score") for module in modules if module.get("assessment_score") is not None]
+    scored = [module.get("assessment_score") for module in covered_modules if module.get("assessment_score") is not None]
     average = round(sum(scored) / len(scored)) if scored else None
     urgent = sum(1 for finding in findings if finding.priority in {"critical", "high"})
-    evidence_total = sum(len(module.get("evidence", [])) for module in modules)
+    evidence_total = sum(len(module.get("evidence", [])) for module in covered_modules)
+    unscored = len(covered_modules) - len(scored)
     stats = [
         ("Overall score", str(average) if average is not None else "—", pdf_score_pill(average),
          f"Average of the {len(scored)} scored area{'s' if len(scored) != 1 else ''}" if scored else "No areas scored yet"),
-        ("Areas reviewed", str(len(modules)), None, f"{len(scored)} scored" + (f", {len(modules) - len(scored)} not scored" if len(scored) < len(modules) else "")),
+        ("Areas reviewed", str(len(covered_modules)), None, f"{len(scored)} scored" + (f", {unscored} not scored" if unscored else "")),
         ("Findings", str(len(findings)), None, ""),
         ("Critical & high", str(urgent), ("Act first", PDF_DANGER, PDF_WHITE) if urgent else None, ""),
         ("Evidence items", str(evidence_total), None, f"{screenshot_total} screenshot{'s' if screenshot_total != 1 else ''} shown in this report"),
@@ -778,10 +795,45 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
     summary_modules = [{"title": area["title"], "finding_count": len(area["findings"]), "best_rank": area["best_rank"]} for area in areas]
     summary = build_report_summary(client, audit_type, summary_modules or modules, findings, average) if include_summary and modules else ""
 
+    scope_data = snapshot.get("scope_data") or {}
+    tools = [str(tool) for tool in scope_data.get("tools_used") or [] if str(tool).strip()]
+    if str(scope_data.get("tools_other") or "").strip():
+        tools.append(str(scope_data["tools_other"]).strip())
+
+    def nice_date(value):
+        try:
+            return date.fromisoformat(str(value)).strftime("%d %b %Y")
+        except ValueError:
+            return ""
+
+    date_from, date_to = nice_date(scope_data.get("date_from")), nice_date(scope_data.get("date_to"))
+    scope = {
+        "markets": str(scope_data.get("target_markets") or "").strip(),
+        "tools": tools,
+        "date_range": f"{date_from} – {date_to}" if date_from and date_to else "",
+        "areas": [module.get("title", "") for module in covered_modules],
+        "not_covered": not_covered,
+    }
+
+    research_data = snapshot.get("research_data") or {}
+    research = {}
+    for section in ("crawl", "backlinks"):
+        values = {key: str(value).strip() for key, value in (research_data.get(section) or {}).items() if str(value or "").strip()}
+        if values:
+            research[section] = values
+    keyword_data = research_data.get("keywords") or {}
+    movers = [row for row in keyword_data.get("movers") or [] if isinstance(row, dict) and str(row.get("item") or "").strip()]
+    rankings = [row for row in keyword_data.get("rankings") or [] if isinstance(row, dict) and str(row.get("keyword") or "").strip()]
+    if movers or rankings or str(keyword_data.get("notes") or "").strip():
+        research["keywords"] = {"movers": movers, "rankings": rankings, "notes": str(keyword_data.get("notes") or "").strip()}
+
+    covered_titles = [module.get("title", "") for module in covered_modules]
     return {
         "client": client,
         "audit_type": audit_type,
-        "cover_sub": " • ".join(module.get("title", "") for module in modules[:4]) + (" • more" if len(modules) > 4 else ""),
+        "cover_sub": " • ".join(covered_titles[:4]) + (" • more" if len(covered_titles) > 4 else ""),
+        "scope": scope,
+        "research": research,
         "website": website,
         "domain": domain,
         "initials": "".join(word[:1] for word in client.split()[:2]).upper() or "AP",

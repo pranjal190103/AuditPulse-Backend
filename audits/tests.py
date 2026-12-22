@@ -678,6 +678,50 @@ class AuditWorkflowTests(APITestCase):
         self.assertEqual(area["images"][0]["notes"], "TTFB 1.9s")
         self.assertTrue(all(key in area["findings"][0] for key in ("problem", "evidence", "impact", "why", "action")))
 
+    def test_scope_research_and_not_covered_are_saved_and_reported(self):
+        from .views import build_pdf_context, snapshot_audit
+
+        audit = self.make_reportable_audit()
+        self.sign_in()
+        url = f"/api/audits/{audit.id}/"
+        incomplete = self.client.patch(url, {"scope_data": {"target_markets": "USA", "tools_used": []}}, format="json")
+        self.assertEqual(incomplete.status_code, 400)
+        self.assertIn("tools used, date range", str(incomplete.data))
+        backwards = self.client.patch(url, {"scope_data": {"target_markets": "USA", "tools_used": ["GA4"], "date_from": "2026-12-01", "date_to": "2026-11-01"}}, format="json")
+        self.assertEqual(backwards.status_code, 400)
+        saved = self.client.patch(url, {"scope_data": {"target_markets": " USA, UK ", "tools_used": ["Google Search Console", ""], "tools_other": "Screaming Frog",
+                                                       "date_from": "2026-09-01", "date_to": "2026-11-30"},
+                                        "research_data": {"crawl": {"indexed": "1,240", "broken_links": "18", "junk": "x"},
+                                                          "backlinks": {}, "keywords": {"movers": [{"item": "hire php developer", "before": "10", "after": "4", "metric": "Position"}, {"item": ""}]}}},
+                                  format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data["scope_data"]["target_markets"], "USA, UK")
+        self.assertEqual(saved.data["scope_data"]["tools_used"], ["Google Search Console"])
+        self.assertNotIn("junk", saved.data["research_data"]["crawl"])
+        self.assertEqual(len(saved.data["research_data"]["keywords"]["movers"]), 1)
+
+        paid = AuditModule.objects.create(audit=audit, key="paid", title="Paid media", category="PAID CHANNELS", assessment_score=90)
+        no_reason = self.client.patch(f"/api/modules/{paid.id}/", {"not_covered": True}, format="json")
+        self.assertEqual(no_reason.status_code, 400)
+        marked = self.client.patch(f"/api/modules/{paid.id}/", {"not_covered": True, "not_covered_reason": "No paid campaigns running"}, format="json")
+        self.assertEqual(marked.status_code, 200)
+        paid.refresh_from_db()
+        self.assertIsNone(paid.assessment_score)
+
+        audit.refresh_from_db()
+        context = build_pdf_context(snapshot_audit(audit))
+        self.assertNotIn("Paid media", context["cover_sub"])
+        self.assertNotIn("Paid media", [area["title"] for area in context["areas"]])
+        self.assertEqual(context["scope"]["not_covered"], [{"title": "Paid media", "reason": "No paid campaigns running"}])
+        row = next(row for row in context["scorecard"] if row["title"] == "Paid media")
+        self.assertTrue(row["not_covered"])
+        stats = {label: value for label, value, _pill, _note in context["stats"]}
+        self.assertEqual(stats["Areas reviewed"], str(len(context["areas"])))
+        self.assertEqual(context["scope"]["tools"], ["Google Search Console", "Screaming Frog"])
+        self.assertEqual(context["scope"]["date_range"], "01 Sep 2026 – 30 Nov 2026")
+        self.assertEqual(context["research"]["crawl"], {"indexed": "1,240", "broken_links": "18"})
+        self.assertNotIn("backlinks", context["research"])
+
     def test_pdf_report_for_an_empty_audit(self):
         from .views import render_report_pdf, snapshot_audit
 

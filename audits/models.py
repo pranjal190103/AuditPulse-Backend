@@ -34,6 +34,10 @@ class Audit(models.Model):
     team_assignments = models.JSONField(default=dict, blank=True)
     client_assets = models.JSONField(default=list, blank=True)
     roadmap_data = models.JSONField(default=dict, blank=True)
+    # Scope & Method: target markets, tools used, date range (required in the Client profile step)
+    scope_data = models.JSONField(default=dict, blank=True)
+    # Optional report sections, shown only when filled: technical crawl, backlinks, keywords
+    research_data = models.JSONField(default=dict, blank=True)
     quality_checks = models.JSONField(default=dict, blank=True)
     delivery_data = models.JSONField(default=dict, blank=True)
     commercial_data = models.JSONField(default=dict, blank=True)
@@ -85,6 +89,9 @@ class AuditModule(models.Model):
     assessment_score = models.PositiveSmallIntegerField(null=True, blank=True)
     assessment_notes = models.TextField(blank=True)
     benchmark_notes = models.TextField(blank=True)
+    # An area left out of this audit: shown only in the scorecard as "Not covered in this audit"
+    not_covered = models.BooleanField(default=False)
+    not_covered_reason = models.CharField(max_length=240, blank=True)
     position = models.PositiveSmallIntegerField(default=0)
 
     class Meta:

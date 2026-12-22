@@ -26,3 +26,10 @@ ENGAGEMENT_PACKAGES = {
         "cadence": "per month",
     },
 }
+
+
+# Optional report sections ("show in the report only when filled"). Keywords also has two row lists.
+RESEARCH_FIELDS = {
+    "crawl": ("indexed", "excluded", "broken_links", "redirect_chains", "duplicate_titles", "duplicate_meta", "structured_data", "notes"),
+    "backlinks": ("referring_domains", "total_backlinks", "authority_score", "authority_source", "unnatural_links", "notes"),
+}

@@ -40,6 +40,18 @@ CONTENT_W = PAGE_W - 2 * MARGIN
 BODY_BOTTOM, BODY_TOP = 52, 74
 BODY_H = PAGE_H - BODY_BOTTOM - BODY_TOP
 
+# Contact details for the last page (from the marketing team)
+CONTACT_EMAIL = "sales@virtualemployee.com"
+CONTACT_PHONES = [("USA", "+1 772 222 3505", "+17722223505"), ("Canada", "+1 772 222 3505", "+17722223505"),
+                  ("UK", "+44 1691 887766", "+441691887766"), ("Australia", "+61 340 541 697", "+61340541697")]
+
+# Scoring key (agreed with the marketing team)
+SCORE_BANDS = [
+    ("70+", "Good", "The basics work and only small fixes are left."),
+    ("40–69", "Needs work", "Clear gaps that are costing traffic or leads."),
+    ("Under 40", "Weak", "Core basics are missing."),
+]
+
 PRIORITY = {
     "critical": ("Critical Priority", DANGER_TEXT, white),
     "high": ("High Priority", DANGER, white),
@@ -232,8 +244,12 @@ def finding_card(st, finding, width):
         commands.append(("TOPPADDING", (0, 1), (-1, 1), 12))
     for index in spans:
         commands.append(("SPAN", (0, index), (1, index)))
+    if len(rows) > 1:
+        # Never leave a card's title alone at the bottom of a page.
+        commands.append(("NOSPLIT", (0, 0), (-1, 1)))
     table.setStyle(TableStyle(commands))
-    return table
+    # Short cards move to the next page in one piece; very long ones still split.
+    return KeepTogether([table])
 
 
 def info_box(title, items, numbered=False, padding=18, limit=300):
@@ -292,6 +308,28 @@ class EvidenceShot(Flowable):
             _, h = par.wrap(self.width - 2 * self.PAD, 1000)
             y -= h
             par.drawOn(canvas, self.PAD, y)
+
+
+CRAWL_STATS = [("indexed", "Pages indexed"), ("excluded", "Pages excluded"), ("broken_links", "Broken links"),
+               ("redirect_chains", "Redirect chains"), ("duplicate_titles", "Duplicate titles"), ("duplicate_meta", "Duplicate meta descriptions")]
+
+
+def stat_card(label, value):
+    return card([[[Paragraph(esc(label, 60), style("stl", size=10.5, leading=13.5, color=MUTED, spaceAfter=6)),
+                   Paragraph(esc(value, 40), style("stv", "SemiBold", 20, 24))]]], padding=12, radius=14)
+
+
+def data_table(headings, rows, widths):
+    body = [[Paragraph(text, style("dth", "SemiBold", 10.5, 14)) for text in headings]]
+    for row in rows:
+        body.append([Paragraph(esc(value, 200) or "—", style("dtd", "Medium" if index == 0 else "Regular", 10.5, 14, color=INK if index == 0 else MUTED))
+                     for index, value in enumerate(row)])
+    table = Table(body, colWidths=[CONTENT_W * width for width in widths], repeatRows=1)
+    table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 14), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+                               ("ROUNDEDCORNERS", [12, 12, 12, 12]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
+    return table
 
 
 def competitor_table(competitors):
@@ -519,7 +557,36 @@ def build_pdf(report):
     elif opportunities and report["goal"]:
         story += [Spacer(1, 18), info_box("The Goal", [report["goal"]], limit=1200)]
 
-    # 2. One section per area: notes, findings with their proof, then the screenshots
+    # 2. Scope & Method + scoring key
+    story.append(PageBreak())
+    scope = report["scope"]
+    story += section_head(st, f"{audit_type} / Scope & Method", "Scope & Method", "What this audit looked at, the data it used and how areas are scored.")
+    missing = '<font color="#b81414">Not provided</font>'
+    label_style = style("scl", "SemiBold", 9.5, 12, color=TEAL, spaceAfter=3)
+    value_style = style("scv", "Medium", 11.5, 15.5, color=INK, spaceAfter=12)
+    left = [Paragraph("TARGET MARKETS", label_style), Paragraph(esc(scope["markets"], 300) or missing, value_style),
+            Paragraph("DATA SOURCES & TOOLS", label_style), Paragraph(esc(", ".join(scope["tools"]), 400) or missing, value_style),
+            Paragraph("DATE RANGE ANALYSED", label_style), Paragraph(esc(scope["date_range"]) or missing, value_style),
+            Paragraph("AREAS AUDITED", label_style), Paragraph(esc(", ".join(scope["areas"]), 600) or "—", value_style)]
+    if scope["not_covered"]:
+        left.append(Paragraph("NOT COVERED IN THIS AUDIT", label_style))
+        for item in scope["not_covered"]:
+            left.append(Paragraph(f"<b>{esc(item['title'], 80)}</b>" + (f" — {esc(item['reason'], 240)}" if item["reason"] else ""), style("scn", size=11, leading=15, color=MUTED, spaceAfter=4)))
+    band_rows = []
+    for band, label, meaning in SCORE_BANDS:
+        _, bg, fg = score_pill({"Good": 80, "Needs work": 50, "Weak": 10}[label])
+        band_rows.append([Paragraph(band, style("sb", "SemiBold", 12, 16)), Pill(label, bg, fg), Paragraph(meaning, style("sm", size=10.5, leading=14, color=MUTED))])
+    bands = Table(band_rows, colWidths=[62, 88, CONTENT_W * 0.42 - 150 - 36])
+    bands.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 6),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER)]))
+    key = card([[[Paragraph("How Areas Are Scored", style("skh", "SemiBold", 14, 18, color=INFO_HOVER, spaceAfter=8)), bands,
+                  Paragraph("Overall score is the average of the scored areas.", style("ska", "Medium", 10.5, 14, color=INK, spaceBefore=10))]]],
+               bg=INFO_LIGHT, border=HexColor("#b9c3ee"), padding=18, radius=16)
+    columns = Table([[left, key]], colWidths=[CONTENT_W * 0.56, CONTENT_W * 0.44])
+    columns.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 24), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
+    story.append(columns)
+
+    # 3. One section per area: notes, findings with their proof, then the screenshots
     note_style = style("areanote", "Regular", 12, 17, color=MUTED, spaceAfter=10)
     for number, area in enumerate(report["areas"], start=1):
         # each area starts on a new page unless there is still good room on the current one
@@ -568,32 +635,86 @@ def build_pdf(report):
             for shot in shots[1:]:
                 story += [Spacer(1, 12), shot]
 
-    # 3. Named competitors (only when the audit has no Market & competitors area to hold them)
+    # 4. Optional search data, only when the audit team filled it in
+    research = report["research"]
+    if research:
+        story.append(PageBreak())
+        story += section_head(st, f"{audit_type} / Search data", "Search Data", "Figures from the audit tools for the date range analysed.")
+        if research.get("crawl"):
+            crawl = research["crawl"]
+            cells = [stat_card(label, crawl.get(key)) for key, label in CRAWL_STATS if crawl.get(key)]
+            block = [Paragraph("Technical Crawl Summary", style("rch", "SemiBold", 15, 20, spaceAfter=8))]
+            for start in range(0, len(cells), 3):  # three cards per row
+                row = cells[start:start + 3]
+                block += [row_of(row + [""] * (3 - len(row)), 10), Spacer(1, 10)]
+            story.append(KeepTogether(block))
+            if crawl.get("structured_data"):
+                story += [Spacer(1, 8), Paragraph(f"<b>Structured data:</b> {esc(crawl['structured_data'], 300)}", style("rcs", size=11, leading=15, color=MUTED))]
+            if crawl.get("notes"):
+                story += [Spacer(1, 4), Paragraph(esc(crawl["notes"], 600), style("rcn", size=11, leading=15, color=MUTED))]
+            story.append(Spacer(1, 18))
+        if research.get("backlinks"):
+            links = research["backlinks"]
+            authority = links.get("authority_score", "")
+            cells = [stat_card(label, links.get(key)) for key, label in (("referring_domains", "Referring domains"), ("total_backlinks", "Total backlinks")) if links.get(key)]
+            if authority:
+                cells.append(stat_card("Authority score" + (f" ({links['authority_source']})" if links.get("authority_source") else ""), authority))
+            block = [Paragraph("Backlinks & Authority", style("rbh", "SemiBold", 15, 20, spaceAfter=8))]
+            if cells:
+                block.append(row_of(cells + [""] * (3 - len(cells)), 10))
+            story += [CondPageBreak(140), KeepTogether(block)]
+            if links.get("unnatural_links"):
+                story += [Spacer(1, 8), Paragraph(f"<b>Unnatural or toxic links:</b> {esc(links['unnatural_links'], 300)}", style("rbu", size=11, leading=15, color=MUTED))]
+            if links.get("notes"):
+                story += [Spacer(1, 4), Paragraph(esc(links["notes"], 600), style("rbn", size=11, leading=15, color=MUTED))]
+            story.append(Spacer(1, 18))
+        if research.get("keywords"):
+            words = research["keywords"]
+            story += [CondPageBreak(140), Paragraph("Keywords", style("rkh", "SemiBold", 15, 20, spaceAfter=8))]
+            if words["movers"]:
+                story.append(KeepTogether([Paragraph("Biggest gains and losses", style("rkm", "SemiBold", 11.5, 15, color=MUTED, spaceAfter=6)),
+                                           data_table(("Query or page", "Before", "After", "Metric"), [(row.get("item"), row.get("before"), row.get("after"), row.get("metric")) for row in words["movers"]], (0.52, 0.14, 0.14, 0.2))]))
+                story.append(Spacer(1, 12))
+            if words["rankings"]:
+                story.append(KeepTogether([Paragraph("Rankings for priority keywords", style("rkr", "SemiBold", 11.5, 15, color=MUTED, spaceAfter=6)),
+                                           data_table(("Keyword", "Position", "Ranking page"), [(row.get("keyword"), row.get("position"), row.get("page")) for row in words["rankings"]], (0.4, 0.14, 0.46))]))
+                story.append(Spacer(1, 12))
+            if words["notes"]:
+                story.append(Paragraph(esc(words["notes"], 600), style("rkn", size=11, leading=15, color=MUTED)))
+
+    # 5. Named competitors (only when the audit has no Market & competitors area to hold them)
     if report["competitors"] and not any(area["key"] == "competitors" for area in report["areas"]):
         story.append(PageBreak())
         story += section_head(st, f"{audit_type} / Market & competitors", "Competitors Reviewed",
                               "The competitors this audit compared against, and what the team noted for each.")
         story.append(competitor_table(report["competitors"]))
 
-    # 4. Current performance + scorecard (kept on one page)
+    # 6. Current performance + scorecard (kept on one page)
     story.append(PageBreak())
-    story += section_head(st, f"{audit_type} / Scorecard", "Current Performance", None)
+    story += section_head(st, f"{audit_type} / Scorecard", "Current Performance", None)[:2] + [Spacer(1, 8)]
     stat_cells = []
     for label, value, pill, note in report["stats"]:
-        content = [Paragraph(label, style("sl", size=11, color=MUTED, spaceAfter=8))]
+        content = [Paragraph(label, style("sl", size=10.5, color=MUTED, spaceAfter=4))]
         if pill:
-            value_row = Table([[Paragraph(value, style("sv2", "SemiBold", 24, 28)), Pill(*pill)]], hAlign="LEFT")
+            value_row = Table([[Paragraph(value, style("sv2", "SemiBold", 20, 23)), Pill(*pill)]], hAlign="LEFT")
             value_row.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 8), ("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
             content.append(value_row)
         else:
-            content.append(Paragraph(value, style("sv", "SemiBold", 24, 28)))
+            content.append(Paragraph(value, style("sv", "SemiBold", 20, 23)))
         if note:
-            content.append(Paragraph(esc(note, 80), style("snote", size=9.5, leading=12.5, color=SUBTLE, spaceBefore=6)))
-        stat_cells.append(card([[content]], padding=11, radius=16))
+            content.append(Paragraph(esc(note, 80), style("snote", size=9, leading=11.5, color=SUBTLE, spaceBefore=3)))
+        stat_cells.append(card([[content]], padding=9, radius=14))
     story += [row_of(stat_cells, 10), Spacer(1, 14)]
     if report["scorecard"]:
         rows = [[Paragraph(text, style("th", "SemiBold", 11)) for text in ("Area", "Score", "Rating", "Findings", "Most urgent")]]
         for area in report["scorecard"]:
+            if area.get("not_covered"):
+                name = [Paragraph(esc(area["title"], 70), style("td", "Medium", 11, color=SUBTLE))]
+                if area.get("reason"):
+                    name.append(Paragraph(esc(area["reason"], 160), style("tdr", size=9.5, leading=12.5, color=SUBTLE)))
+                rows.append([name, Paragraph("—", style("td2", size=11, color=SUBTLE)), Pill("Not covered in this audit", BORDER, INK),
+                             Paragraph("—", style("td3", size=11, color=SUBTLE)), Paragraph("—", style("td5", size=11, color=SUBTLE))])
+                continue
             pill = score_pill(area["score"])
             urgent = PRIORITY.get(area["top_priority"]) if area["top_priority"] else None
             rows.append([Paragraph(esc(area["title"], 70), style("td", "Medium", 11)),
@@ -601,13 +722,13 @@ def build_pdf(report):
                          Pill(*pill) if pill else Pill(*not_scored),
                          Paragraph(str(area["finding_count"]), style("td3", size=11)),
                          Pill(*urgent) if urgent else Paragraph("—", style("td5", size=11, color=SUBTLE))])
-        table = Table(rows, colWidths=[CONTENT_W * width for width in (0.34, 0.14, 0.17, 0.12, 0.23)], repeatRows=1)
+        table = Table(rows, colWidths=[CONTENT_W * width for width in (0.32, 0.1, 0.24, 0.1, 0.24)], repeatRows=1)
         table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                                    ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                                    ("LEFTPADDING", (0, 0), (-1, -1), 18), ("BOX", (0, 0), (-1, -1), 0.8, BORDER), ("ROUNDEDCORNERS", [14, 14, 14, 14])]))
         story.append(KeepTogether([Paragraph("How Each Area Scored", style("sub0", "SemiBold", 15, 19, spaceAfter=8)), table]))
 
-    # 5. Roadmap: each phase with its actions, owner and expected outcome; then the 90-day targets
+    # 7. Roadmap: each phase with its actions, owner and expected outcome; then the 90-day targets
     if report["roadmap"] or report["kpis"]:
         story.append(PageBreak())
         story += section_head(st, f"{audit_type} / Roadmap", "From Audit Findings to Growth",
@@ -646,7 +767,7 @@ def build_pdf(report):
                                        ("ROUNDEDCORNERS", [14, 14, 14, 14]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
             story += [Spacer(1, 10), KeepTogether([Paragraph("Current vs. 90-Day Targets", style("sub", "SemiBold", 15, 19, spaceAfter=8)), table])]
 
-    # 5. Closing page
+    # 8. Closing page
     story += [NextPageTemplate("closing"), PageBreak()]
     people = []
     if report["creator"]:
@@ -660,10 +781,20 @@ def build_pdf(report):
     lines.append(Paragraph(f"{meta}  ·  This report reflects the AuditPulse record for {esc(report['client'], 80)}.", style("cp2", size=11, leading=15, color=HexColor("#c1c1c1"), spaceAfter=10)))
     lines.append(Paragraph(f'<a href="{report["app_url"]}" color="#03d5b2">AuditPulse</a> is a product of <a href="{report["ve_url"]}" color="#03d5b2">Virtual Employee</a>  ·  '
                            f'<a href="{report["ve_url"]}" color="#03d5b2">virtualemployee.com</a>', style("cp3", "Medium", 11.5, 16, color=white)))
+    subject = f"{report['client']} audit: next steps".replace(" ", "%20")
+    email_link = f'<a href="mailto:{CONTACT_EMAIL}?subject={subject}" color="#03d5b2">{CONTACT_EMAIL}</a>'
+    phone_style = style("cph", "Medium", 12, 17, color=white, spaceAfter=4)
+    phones = [Paragraph(f'<font color="#9cc3bd">{country}</font>&nbsp;&nbsp;<a href="tel:{dial}" color="#ffffff">{shown}</a>', phone_style) for country, shown, dial in CONTACT_PHONES]
+    contact = card([[[Paragraph("TALK TO US", style("cte", "SemiBold", 10, color=BRAND, spaceAfter=8)),
+                      Paragraph(f"Email {email_link} to agree the first 30 days.", style("cem", "Medium", 13, 18, color=white, spaceAfter=12))] + phones]],
+                   bg=HexColor("#22282f"), border=HexColor("#3a424b"), padding=22, radius=18)
+    record = card([[lines]], bg=HexColor("#22282f"), border=HexColor("#3a424b"), padding=22, radius=18)
+    pair = Table([[contact, record]], colWidths=[CONTENT_W * 0.46, CONTENT_W * 0.54])
+    pair.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 14), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
     story += [Paragraph("NEXT STEP", style("ce", "SemiBold", 10.5, color=BRAND, spaceAfter=10)),
               Paragraph("Prepared by Virtual Employee", style("ch", "SemiBold", 30, 34, color=white, spaceAfter=10)),
-              Paragraph("Our team can take this plan from findings to results. Let's agree the first 30 days together.", style("cl", "Medium", 15, 20, color=HexColor("#c1c1c1"), spaceAfter=28)),
-              card([[lines]], bg=HexColor("#22282f"), border=HexColor("#3a424b"), padding=22, radius=18)]
+              Paragraph("Our team can take this plan from findings to results. Let's agree the first 30 days together.", style("cl", "Medium", 15, 20, color=HexColor("#c1c1c1"), spaceAfter=24)),
+              pair]
     doc.build(story)
     return buffer.getvalue()
 
