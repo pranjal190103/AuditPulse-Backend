@@ -641,10 +641,42 @@ class AuditWorkflowTests(APITestCase):
             self.assertIn("https://www.example.com", links)
             self.assertIn("Long <finding> & 0", text)
             self.assertIn("What Does This Mean?", text)
-            self.assertIn("+ 4 more", text)
+            self.assertIn("Action 11", text)  # every roadmap action is listed
+            self.assertIn("Area 01", text)
+            self.assertNotIn("Finding 01", text)
             self.assertTrue(document[0].get_images(), "cover shows the captured homepage and the logo")
             self.assertLess(len(document.tobytes()), 3_000_000)
             document.close()
+
+    def test_pdf_context_counts_kpis_competitors_and_cover(self):
+        import io
+        from PIL import Image as PILImage
+        from .views import build_pdf_context, snapshot_audit
+
+        buffer = io.BytesIO()
+        PILImage.new("RGB", (800, 500), (200, 200, 200)).save(buffer, "PNG")
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.client_assets = [{"category": "Competitor", "label": "Rival Co", "url": "https://rival.example", "notes": "Shows prices"},
+                                   {"category": "Website & sitemap", "label": "Sitemap", "url": "https://example.com/sitemap.xml"}]
+            audit.roadmap_data = {"kpis": [{"name": "Clicks", "baseline": "2390", "target": "3000", "unit": "Monthly clicks, 90 days"}], "items": []}
+            audit.save()
+            module = audit.modules.get(key="seo")
+            module.assessment_score = 55
+            module.save()
+            Evidence.objects.create(audit=audit, module=module, label="PageSpeed", notes="TTFB 1.9s", added_by=self.owner,
+                                    attachment=SimpleUploadedFile("pagespeed.png", buffer.getvalue(), content_type="image/png"))
+            context = build_pdf_context(snapshot_audit(audit))
+        self.assertEqual(context["opportunities"][0]["mix"], "1 Critical · 1 High · 1 Medium · 1 Low")
+        self.assertEqual(context["kpis"], [{"name": "Clicks", "baseline": "2390", "target": "3000", "unit": "Monthly clicks, 90 days"}])
+        self.assertEqual(context["competitors"], [{"name": "Rival Co", "url": "https://rival.example", "notes": "Shows prices"}])
+        self.assertIsNone(context["cover_image"], "only a captured homepage goes on the cover")
+        stats = {label: (value, note) for label, value, _pill, note in context["stats"]}
+        self.assertEqual(stats["Overall score"], ("55", "Average of the 1 scored area"))
+        self.assertEqual(stats["Evidence items"][1], "1 screenshot shown in this report")
+        area = context["areas"][0]
+        self.assertEqual(area["images"][0]["notes"], "TTFB 1.9s")
+        self.assertTrue(all(key in area["findings"][0] for key in ("problem", "evidence", "impact", "why", "action")))
 
     def test_pdf_report_for_an_empty_audit(self):
         from .views import render_report_pdf, snapshot_audit

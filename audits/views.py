@@ -674,6 +674,7 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
 
     areas, scorecard = [], []
     cover_image = None
+    screenshot_total = 0
     for module in modules:
         key = module.get("key")
         module_findings = [finding for finding in findings if finding.module_key == key]
@@ -684,55 +685,64 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
             key=lambda item: (not str(item.get("attachment_name", "")).startswith(CAPTURE_PREFIX), item["id"]),
         )
         for item in pictures:
-            if not (item.get("is_image") and item.get("id")):
-                continue
             reader = reader_for(item["id"])
             if reader is None:
                 continue
-            images.append((reader, item.get("label", "")))
+            images.append({"reader": reader, "label": item.get("label", ""), "notes": item.get("notes", "") if item.get("notes") != CAPTURE_NOTE else ""})
             if cover_image is None and str(item.get("attachment_name", "")).startswith(f"{CAPTURE_PREFIX}home-desktop"):
                 cover_image = reader
         top = module_findings[0].priority if module_findings else None
         score = module.get("assessment_score")
         scorecard.append({"title": module.get("title", ""), "score": score, "finding_count": len(module_findings), "top_priority": top if top in PRIORITY_ORDER else None})
         notes = (module.get("assessment_notes") or "").strip()
+        benchmark = (module.get("benchmark_notes") or "").strip()
         if module_findings or notes or images:
+            screenshot_total += len(images)
             areas.append({
                 "key": key,
                 "title": module.get("title", ""),
                 "score": score,
                 "notes": notes,
+                "benchmark": benchmark,
                 "findings": [
-                    {"priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium", "title": finding.title,
-                     "text": finding.problem or finding.impact or finding.evidence}
+                    {
+                        "priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium",
+                        "title": finding.title,
+                        "problem": (finding.problem or "").strip(),
+                        "evidence": (finding.evidence or "").strip(),
+                        "impact": (finding.impact or "").strip(),
+                        "why": (finding.why_it_matters or "").strip(),
+                        "action": (finding.recommendation or "").strip(),
+                    }
                     for finding in module_findings
                 ],
-                "why": unique_texts((finding.why_it_matters for finding in module_findings), 5),
-                "actions": unique_texts((finding.recommendation for finding in module_findings), 5),
                 "images": images,
                 "best_rank": PRIORITY_ORDER.get(top, 9) if top else 9,
             })
-    if cover_image is None:
-        website_area = next((area for area in areas if area["key"] == "website" and area["images"]), None)
-        cover_image = (website_area or next((area for area in areas if area["images"]), {"images": [(None, "")]}))["images"][0][0]
 
+    # Top opportunities: the 3 areas with the most urgent findings, with the real priority mix
     ranked = sorted((area for area in areas if area["findings"]), key=lambda area: (area["best_rank"], -len(area["findings"])))[:3]
-    opportunities = [
-        {"title": area["title"], "desc": area["findings"][0]["title"], "priority": area["findings"][0]["priority"], "count": len(area["findings"])}
-        for area in ranked
-    ]
+    opportunities = []
+    for area in ranked:
+        mix = []
+        for key in PRIORITY_ORDER:
+            count = sum(1 for finding in area["findings"] if finding["priority"] == key)
+            if count:
+                mix.append(f"{count} {PRIORITY_LABELS.get(key, key.title()).replace(' Priority', '')}")
+        opportunities.append({"title": area["title"], "desc": area["findings"][0]["title"], "priority": area["findings"][0]["priority"],
+                              "count": len(area["findings"]), "mix": " · ".join(mix)})
 
     scored = [module.get("assessment_score") for module in modules if module.get("assessment_score") is not None]
     average = round(sum(scored) / len(scored)) if scored else None
     urgent = sum(1 for finding in findings if finding.priority in {"critical", "high"})
     evidence_total = sum(len(module.get("evidence", [])) for module in modules)
-    average_pill = pdf_score_pill(average)
     stats = [
-        ("Overall score", str(average) if average is not None else "—", average_pill),
-        ("Areas reviewed", str(len(modules)), None),
-        ("Findings", str(len(findings)), None),
-        ("Critical & high", str(urgent), ("Act first", PDF_DANGER, PDF_WHITE) if urgent else None),
-        ("Evidence items", str(evidence_total), None),
+        ("Overall score", str(average) if average is not None else "—", pdf_score_pill(average),
+         f"Average of the {len(scored)} scored area{'s' if len(scored) != 1 else ''}" if scored else "No areas scored yet"),
+        ("Areas reviewed", str(len(modules)), None, f"{len(scored)} scored" + (f", {len(modules) - len(scored)} not scored" if len(scored) < len(modules) else "")),
+        ("Findings", str(len(findings)), None, ""),
+        ("Critical & high", str(urgent), ("Act first", PDF_DANGER, PDF_WHITE) if urgent else None, ""),
+        ("Evidence items", str(evidence_total), None, f"{screenshot_total} screenshot{'s' if screenshot_total != 1 else ''} shown in this report"),
     ]
 
     roadmap_data = snapshot.get("roadmap_data") or {}
@@ -740,21 +750,24 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
     for item in roadmap_data.get("items", []):
         if item.get("title"):
             groups.setdefault(item.get("phase") or "Next steps", []).append(item)
-    ordered = [phase for phase in PHASE_ORDER if phase in groups] + [phase for phase in groups if phase not in PHASE_ORDER]
+    ordered = PHASE_ORDER + [phase for phase in groups if phase not in PHASE_ORDER]
     roadmap = []
-    for phase in ordered:
-        items = groups[phase]
-        heading, title = PHASE_TITLES.get(phase, (phase, "Next Steps"))
-        ranks = [PRIORITY_ORDER[item.get("priority")] for item in items if item.get("priority") in PRIORITY_ORDER]
-        best = next((key for key, value in PRIORITY_ORDER.items() if ranks and value == min(ranks)), None)
-        roadmap.append({
-            "heading": heading, "title": title, "priority": best,
-            "items": [item.get("title", "") for item in items[:8]], "more": max(0, len(items) - 8),
-            "owners": unique_texts((item.get("owner") for item in items), 3),
-        })
+    if groups:
+        for phase in ordered:
+            items = groups.get(phase, [])
+            heading, title = PHASE_TITLES.get(phase, (phase, "Next Steps"))
+            roadmap.append({
+                "heading": heading, "title": title,
+                "items": [{"title": item.get("title", ""), "detail": (item.get("description") or "").strip(), "owner": (item.get("owner") or "").strip()} for item in items],
+            })
     kpis = [
-        (kpi.get("name") or "KPI", f"{kpi.get('baseline') or '—'}{kpi.get('unit') or ''}", f"{kpi.get('target') or '—'}{kpi.get('unit') or ''}")
-        for kpi in roadmap_data.get("kpis", [])[:8]
+        {"name": kpi.get("name") or "KPI", "baseline": str(kpi.get("baseline") or "—"), "target": str(kpi.get("target") or "—"), "unit": str(kpi.get("unit") or "").strip()}
+        for kpi in roadmap_data.get("kpis", [])
+    ]
+    competitors = [
+        {"name": str(asset.get("label", "")).strip(), "url": str(asset.get("url") or "").strip(), "notes": str(asset.get("notes") or "").strip()}
+        for asset in snapshot.get("client_assets", []) or []
+        if isinstance(asset, dict) and asset.get("category") == "Competitor" and str(asset.get("label", "")).strip()
     ]
 
     website = (snapshot.get("website_url") or "").strip()
@@ -788,6 +801,7 @@ def build_pdf_context(snapshot, version_label="", report_date=None):
         "scorecard": scorecard,
         "roadmap": roadmap,
         "kpis": kpis,
+        "competitors": competitors,
         "app_url": getattr(settings, "AUDITPULSE_APP_URL", "https://auditpulse.vestaging.in/"),
         "ve_url": "https://www.virtualemployee.com/",
     }

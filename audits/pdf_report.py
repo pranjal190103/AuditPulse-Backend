@@ -17,7 +17,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (BaseDocTemplate, Flowable, Frame, NextPageTemplate, PageBreak,
+from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Flowable, Frame, KeepTogether, NextPageTemplate, PageBreak,
                                 PageTemplate, Paragraph, Spacer, Table, TableStyle)
 
 logger = logging.getLogger("auditpulse")
@@ -189,22 +189,51 @@ def row_of(cells, gap):
     return table
 
 
-def grid_of(cells, columns, gap, row_gap=10):
-    rows = [cells[index:index + columns] for index in range(0, len(cells), columns)]
-    tables = []
-    for row in rows:
-        row = row + [""] * (columns - len(row))
-        tables += [row_of(row, gap), Spacer(1, row_gap)]
-    return tables[:-1]
-
-
 def finding_card(st, finding, width):
+    """One finding with its proof and reasons: problem, evidence, business impact, why it matters, action.
+
+    Built as rows so a long finding can continue on the next page.
+    """
     label, bg, fg = PRIORITY.get(finding["priority"], PRIORITY["medium"])
     pill = Pill(label, bg, fg)
-    body = [Paragraph(esc(finding["title"], 160), st["card_title"])]
-    if finding["text"]:
-        body += [Spacer(1, 3), Paragraph(esc(finding["text"], 600), st["body"])]
-    return card([[body, pill]], col_widths=[width - pill.w - 30, pill.w + 30], padding=14)
+    label_style = style("flabel", "SemiBold", 9.5, 12, color=TEAL, spaceAfter=2)
+    text_style = style("ftext", size=10.5, leading=14.5, color=MUTED)
+
+    def part(title, text):
+        return [Paragraph(title.upper(), label_style), Paragraph(esc(text, 1500), text_style)] if text else None
+
+    inner = width - 28
+    title_row = Table([[Paragraph(esc(finding["title"], 200), st["card_title"]), pill]], colWidths=[inner - pill.w - 12, pill.w + 12])
+    title_row.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("ALIGN", (1, 0), (1, 0), "RIGHT")]))
+    rows = [[title_row, ""]]
+    spans = [0]
+    problem = part("Problem", finding["problem"])
+    if problem:
+        rows.append([problem, ""])
+        spans.append(len(rows) - 1)
+    for left, right in ((part("Evidence", finding["evidence"]), part("Business impact", finding["impact"])),
+                        (part("Why it matters", finding["why"]), part("Recommended action", finding["action"]))):
+        if left and right:
+            rows.append([left, right])
+        elif left or right:
+            rows.append([left or right, ""])
+            spans.append(len(rows) - 1)
+    table = Table(rows, colWidths=[width / 2, width / 2], splitByRow=1)
+    commands = [
+        ("BACKGROUND", (0, 0), (-1, -1), white), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+        ("ROUNDEDCORNERS", [14, 14, 14, 14]), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 14), ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+        ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, 0), 14), ("BOTTOMPADDING", (0, -1), (-1, -1), 14),
+    ]
+    if len(rows) > 1:
+        commands.append(("LINEBELOW", (0, 0), (-1, 0), 0.6, BORDER))
+        commands.append(("TOPPADDING", (0, 1), (-1, 1), 12))
+    for index in spans:
+        commands.append(("SPAN", (0, index), (1, index)))
+    table.setStyle(TableStyle(commands))
+    return table
 
 
 def info_box(title, items, numbered=False, padding=18, limit=300):
@@ -215,16 +244,72 @@ def info_box(title, items, numbered=False, padding=18, limit=300):
     return card([[[head] + lines]], bg=INFO_LIGHT, border=HexColor("#b9c3ee"), radius=16, padding=padding)
 
 
-def picture(reader, caption, max_w, max_h):
-    width, height = reader.getSize()
-    scale = min(max_w / width, max_h / height)
-    image = DrawnImage(reader, width * scale, height * scale)
-    rows = [[image]]
-    if caption:
-        rows.append([Paragraph(esc(caption, 120), style("cap", "Medium", 9.5, 12, color=SUBTLE, alignment=1))])
-    shot = card(rows, padding=6, col_widths=[width * scale + 12], radius=14)
-    shot.hAlign = "CENTER"
-    return shot
+class EvidenceShot(Flowable):
+    """A screenshot in a rounded frame with its label and note underneath.
+
+    It shrinks to fit the space left on the page, but never below MIN_HEIGHT;
+    when even that doesn't fit, it moves to the next page at full size.
+    """
+
+    MIN_HEIGHT = 230
+    PAD = 8
+
+    def __init__(self, image, max_w, max_h):
+        super().__init__()
+        self.reader = image["reader"]
+        self.max_w, self.max_h = max_w, max_h
+        self.caption = []
+        if image.get("label"):
+            self.caption.append(Paragraph(esc(image["label"], 160), style("cap", "SemiBold", 10.5, 14, color=INK, alignment=1)))
+        if image.get("notes"):
+            self.caption.append(Paragraph(esc(image["notes"], 400), style("capn", size=10, leading=13.5, color=SUBTLE, alignment=1)))
+        self.hAlign = "CENTER"
+
+    def _caption_height(self, width):
+        return sum(par.wrap(width, 1000)[1] for par in self.caption) + (6 if self.caption else 0)
+
+    def wrap(self, avail_w, avail_h):
+        iw, ih = self.reader.getSize()
+        self.width = min(self.max_w, avail_w)
+        inner = self.width - 2 * self.PAD
+        self.caption_h = self._caption_height(inner)
+        room = avail_h - self.caption_h - 2 * self.PAD - 2
+        full = min(inner / iw, (self.max_h - self.caption_h - 2 * self.PAD) / ih)
+        scale = min(full, room / ih) if room >= self.MIN_HEIGHT else full
+        self.img_w, self.img_h = iw * scale, ih * scale
+        self.height = self.img_h + self.caption_h + 2 * self.PAD
+        return self.width, self.height
+
+    def draw(self):
+        canvas = self.canv
+        canvas.setStrokeColor(BORDER)
+        canvas.setFillColor(white)
+        canvas.setLineWidth(0.8)
+        canvas.roundRect(0, 0, self.width, self.height, 12, stroke=1, fill=1)
+        canvas.drawImage(self.reader, (self.width - self.img_w) / 2, self.height - self.PAD - self.img_h, self.img_w, self.img_h, mask="auto")
+        y = self.height - self.PAD - self.img_h - 6
+        for par in self.caption:
+            _, h = par.wrap(self.width - 2 * self.PAD, 1000)
+            y -= h
+            par.drawOn(canvas, self.PAD, y)
+
+
+def competitor_table(competitors):
+    head = [Paragraph(text, style("cth", "SemiBold", 11)) for text in ("Competitor", "Website", "Comparison notes")]
+    rows = [head]
+    for competitor in competitors:
+        url = competitor["url"]
+        link = f'<a href="{escape(url)}" color="#007982">{esc(url.split("//", 1)[-1].rstrip("/"), 60)}</a>' if url.startswith(("http://", "https://")) else esc(url, 60)
+        rows.append([Paragraph(esc(competitor["name"], 80), style("ctn", "SemiBold", 11.5, 15)),
+                     Paragraph(link or "—", style("ctu", size=10.5, leading=14)),
+                     Paragraph(esc(competitor["notes"], 900) or "—", style("ctx", size=10.5, leading=14.5, color=MUTED))])
+    table = Table(rows, colWidths=[CONTENT_W * 0.22, CONTENT_W * 0.22, CONTENT_W * 0.56], repeatRows=1)
+    table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 16), ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+                               ("BOX", (0, 0), (-1, -1), 0.8, BORDER), ("ROUNDEDCORNERS", [14, 14, 14, 14]),
+                               ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
+    return table
 
 
 def section_head(st, eyebrow, title, lead=None, pill=None):
@@ -407,6 +492,7 @@ def build_pdf(report):
     ])
     story = [NextPageTemplate("content"), PageBreak()]
     audit_type = report["audit_type"]
+    not_scored = ("Not scored", BORDER, INK)
 
     # 1. Top opportunities + what it means
     opportunities = report["opportunities"]
@@ -418,12 +504,12 @@ def build_pdf(report):
         cells = []
         for index, item in enumerate(opportunities, start=1):
             urgent = item["priority"] in ("critical", "high")
-            label, bg, fg = PRIORITY[item["priority"]]
+            _, bg, fg = PRIORITY[item["priority"]]
             issues = item["count"]
             cells.append(card([[[Paragraph(f"{index:02d}", style("num", "Medium", 11, color=SUBTLE, spaceAfter=6)),
                                  Paragraph(esc(item["title"], 60), style("opt", "SemiBold", 17, 21, spaceAfter=6)),
                                  Paragraph(esc(item["desc"], 110), style("optd", size=12, leading=16, color=MUTED, spaceAfter=12)),
-                                 Pill(f"{issues} issue{'s' if issues != 1 else ''} found: {label}", bg, fg)]]],
+                                 Pill(f"{issues} issue{'s' if issues != 1 else ''}: {item['mix']}", bg, fg)]]],
                               bg=DANGER_LIGHT if urgent else WARNING_LIGHT, border=HexColor("#efb9b9") if urgent else WARNING, padding=16, radius=18))
         story.append(row_of(cells + [""] * (3 - len(cells)), 14))
     else:
@@ -433,56 +519,67 @@ def build_pdf(report):
     elif opportunities and report["goal"]:
         story += [Spacer(1, 18), info_box("The Goal", [report["goal"]], limit=1200)]
 
-    # 2. One page per area (+ an evidence page when it has pictures)
+    # 2. One section per area: notes, findings with their proof, then the screenshots
+    note_style = style("areanote", "Regular", 12, 17, color=MUTED, spaceAfter=10)
     for number, area in enumerate(report["areas"], start=1):
-        story.append(PageBreak())
+        # each area starts on a new page unless there is still good room on the current one
+        story += [PageBreak()] if number == 1 else [CondPageBreak(BODY_H * 0.4), Spacer(1, 24)]
         pill = score_pill(area["score"])
-        story += section_head(st, f"{audit_type} / Finding {number:02d} · {area['title']}", area["title"], area["notes"],
-                              pill=(f"{area['score']}/100 · {pill[0]}",) + pill[1:] if pill else None)
-        head_h = sum(flow.wrap(CONTENT_W, BODY_H)[1] + flow.getSpaceAfter() for flow in story[-3:])
-        right = []
-        if area["why"]:
-            right.append(info_box("Why It Matters?", area["why"]))
-        if area["actions"]:
-            right += [Spacer(1, 10)] if right else []
-            right.append(info_box("Recommended Action", area["actions"], numbered=True))
-        left_w = CONTENT_W * 0.6 if right else CONTENT_W
-        left = []
-        for finding in area["findings"]:
-            left += [finding_card(st, finding, left_w - (10 if right else 0)), Spacer(1, 8)]
-        if not left:
-            left = [Paragraph("No findings were logged for this area.", st["body"])]
-        placed = False
-        if right:
-            columns = Table([[left, right]], colWidths=[left_w, CONTENT_W - left_w])
-            columns.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 10),
-                                         ("LEFTPADDING", (1, 0), (1, 0), 6), ("RIGHTPADDING", (1, 0), (1, 0), 0), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
-            _, needed = columns.wrap(CONTENT_W, 100000)
-            if needed <= BODY_H - head_h - 8:
-                story.append(columns)
-                placed = True
-        if not placed:  # too much for one page side by side: stack it so it can run over pages
-            for finding in area["findings"]:
-                story += [finding_card(st, finding, CONTENT_W), Spacer(1, 8)]
-            if not area["findings"]:
-                story.append(left[0])
-            for box in right:
-                story += [Spacer(1, 6), box] if isinstance(box, Table) else []
+        pill = (f"{area['score']}/100 · {pill[0]}",) + pill[1:] if pill else not_scored
+        story += section_head(st, f"{audit_type} / Area {number:02d}", area["title"], None, pill=pill)
         images = area["images"][:MAX_IMAGES_PER_AREA]
+        no_findings = Paragraph("No findings were logged for this area.", style("nof", "Medium", 11.5, 16, color=SUBTLE, spaceAfter=8))
+        if not area["findings"] and images:
+            # nothing to list: notes on the left, the first screenshot beside them
+            left = [Paragraph(esc(area["notes"], 3000), note_style)] if area["notes"] else []
+            if area["benchmark"]:
+                left += [info_box("Benchmark", [area["benchmark"]], limit=1500, padding=14), Spacer(1, 10)]
+            left.append(no_findings)
+            side = Table([[left, EvidenceShot(images[0], CONTENT_W * 0.6, BODY_H - 110)]], colWidths=[CONTENT_W * 0.38, CONTENT_W * 0.62])
+            side.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                                      ("RIGHTPADDING", (0, 0), (0, 0), 18), ("RIGHTPADDING", (1, 0), (1, 0), 0), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
+            story.append(side)
+            if area["key"] == "competitors" and report["competitors"]:
+                story += [Spacer(1, 14), KeepTogether([Paragraph("Competitors Reviewed", style("cmh", "SemiBold", 15, 20, spaceAfter=8)),
+                                                       competitor_table(report["competitors"])])]
+            for image in images[1:]:
+                story += [Spacer(1, 12), EvidenceShot(image, CONTENT_W, BODY_H - 40)]
+            continue
+        if area["notes"]:
+            story.append(Paragraph(esc(area["notes"], 3000), note_style))
+        if area["benchmark"]:
+            story += [info_box("Benchmark", [area["benchmark"]], limit=1500, padding=14), Spacer(1, 10)]
+        story.append(Spacer(1, 4))
+        if area["findings"]:
+            count = len(area["findings"])
+            story.append(Paragraph(f"{count} Finding{'s' if count != 1 else ''}", style("fh", "SemiBold", 15, 20, spaceAfter=8)))
+            for finding in area["findings"]:
+                story += [finding_card(st, finding, CONTENT_W), Spacer(1, 10)]
+        else:
+            story.append(no_findings)
+        if area["key"] == "competitors" and report["competitors"]:
+            story += [Spacer(1, 6), KeepTogether([Paragraph("Competitors Reviewed", style("cmh", "SemiBold", 15, 20, spaceAfter=8)),
+                                                  competitor_table(report["competitors"])])]
         if images:
-            story += [PageBreak(), Paragraph(esc(f"{audit_type} / Finding {number:02d} · {area['title']}", 140), st["eyebrow"]),
-                      Paragraph("Evidence", style("evh", "SemiBold", 22, 26, spaceAfter=16))]
-            columns = 1 if len(images) == 1 else 2
-            cell_w = (CONTENT_W - 16) / columns - 14
-            max_h = 320 if columns == 1 else 290
-            shots = [picture(reader, caption, cell_w if columns > 1 else CONTENT_W * 0.62, max_h) for reader, caption in images]
-            story += grid_of(shots, columns, 16, row_gap=14)
+            heading = Paragraph("Evidence", style("evh", "SemiBold", 15, 20, spaceAfter=8, spaceBefore=8))
+            shots = [EvidenceShot(image, CONTENT_W, BODY_H - 40) for image in images]
+            # start the evidence block only if a readable screenshot still fits under its heading
+            story += [CondPageBreak(EvidenceShot.MIN_HEIGHT + 60), heading, shots[0]]
+            for shot in shots[1:]:
+                story += [Spacer(1, 12), shot]
 
-    # 3. Current performance + scorecard
+    # 3. Named competitors (only when the audit has no Market & competitors area to hold them)
+    if report["competitors"] and not any(area["key"] == "competitors" for area in report["areas"]):
+        story.append(PageBreak())
+        story += section_head(st, f"{audit_type} / Market & competitors", "Competitors Reviewed",
+                              "The competitors this audit compared against, and what the team noted for each.")
+        story.append(competitor_table(report["competitors"]))
+
+    # 4. Current performance + scorecard (kept on one page)
     story.append(PageBreak())
-    story += section_head(st, f"{audit_type} / Scorecard", "Current Performance", report["goal"])
+    story += section_head(st, f"{audit_type} / Scorecard", "Current Performance", None)
     stat_cells = []
-    for label, value, pill in report["stats"]:
+    for label, value, pill, note in report["stats"]:
         content = [Paragraph(label, style("sl", size=11, color=MUTED, spaceAfter=8))]
         if pill:
             value_row = Table([[Paragraph(value, style("sv2", "SemiBold", 24, 28)), Pill(*pill)]], hAlign="LEFT")
@@ -490,51 +587,64 @@ def build_pdf(report):
             content.append(value_row)
         else:
             content.append(Paragraph(value, style("sv", "SemiBold", 24, 28)))
-        stat_cells.append(card([[content]], padding=13, radius=16))
-    story += [row_of(stat_cells, 10), Spacer(1, 22)]
+        if note:
+            content.append(Paragraph(esc(note, 80), style("snote", size=9.5, leading=12.5, color=SUBTLE, spaceBefore=6)))
+        stat_cells.append(card([[content]], padding=11, radius=16))
+    story += [row_of(stat_cells, 10), Spacer(1, 14)]
     if report["scorecard"]:
-        story.append(Paragraph("How Each Area Scored", style("sub0", "SemiBold", 17, 22, spaceAfter=12)))
         rows = [[Paragraph(text, style("th", "SemiBold", 11)) for text in ("Area", "Score", "Rating", "Findings", "Most urgent")]]
         for area in report["scorecard"]:
             pill = score_pill(area["score"])
             urgent = PRIORITY.get(area["top_priority"]) if area["top_priority"] else None
             rows.append([Paragraph(esc(area["title"], 70), style("td", "Medium", 11)),
-                         Paragraph(f"{area['score']}/100" if area["score"] is not None else "Not scored", style("td2", size=11)),
-                         Pill(*pill) if pill else Paragraph("—", style("td4", size=11, color=SUBTLE)),
+                         Paragraph(f"{area['score']}/100" if area["score"] is not None else "—", style("td2", size=11)),
+                         Pill(*pill) if pill else Pill(*not_scored),
                          Paragraph(str(area["finding_count"]), style("td3", size=11)),
                          Pill(*urgent) if urgent else Paragraph("—", style("td5", size=11, color=SUBTLE))])
         table = Table(rows, colWidths=[CONTENT_W * width for width in (0.34, 0.14, 0.17, 0.12, 0.23)], repeatRows=1)
         table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                                   ("TOPPADDING", (0, 0), (-1, -1), 9), ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                                    ("LEFTPADDING", (0, 0), (-1, -1), 18), ("BOX", (0, 0), (-1, -1), 0.8, BORDER), ("ROUNDEDCORNERS", [14, 14, 14, 14])]))
-        story.append(table)
+        story.append(KeepTogether([Paragraph("How Each Area Scored", style("sub0", "SemiBold", 15, 19, spaceAfter=8)), table]))
 
-    # 4. Roadmap + 90-day targets
+    # 5. Roadmap: each phase with its actions, owner and expected outcome; then the 90-day targets
     if report["roadmap"] or report["kpis"]:
         story.append(PageBreak())
         story += section_head(st, f"{audit_type} / Roadmap", "From Audit Findings to Growth",
-                              "A 90-day plan, most urgent work first." if report["roadmap"] else "Targets for the next 90 days.")
-        if report["roadmap"]:
-            cells = []
-            for group in report["roadmap"]:
-                content = [Paragraph(esc(group["heading"], 40).upper(), style("ph", "SemiBold", 10, color=INFO_HOVER, spaceAfter=6)),
-                           Paragraph(esc(group["title"], 60), style("pt", "SemiBold", 17, 21, spaceAfter=10))]
-                if group["priority"]:
-                    content.append(Pill(*PRIORITY[group["priority"]]))
-                content.append(Spacer(1, 12))
-                content += [Paragraph(f"•&nbsp;&nbsp;{esc(item, 140)}", style("pi", size=11.5, leading=16, color=MUTED, spaceAfter=5)) for item in group["items"]]
-                if group["more"]:
-                    content.append(Paragraph(f"+ {group['more']} more", style("pm", "Medium", 11, color=SUBTLE)))
-                if group["owners"]:
-                    content.append(Paragraph(esc("Owner: " + ", ".join(group["owners"]), 120), style("po", size=10, color=SUBTLE, spaceBefore=6)))
-                cells.append(card([[content]], padding=20, radius=18))
-            story += grid_of(cells, 3, 14, row_gap=14)
+                              "A 90-day plan in three phases, with an owner for each action." if report["roadmap"] else "Targets for the next 90 days.")
+        for group in report["roadmap"]:
+            head = Table([[Paragraph(esc(group["heading"], 40).upper(), style("ph", "SemiBold", 10, color=INFO_HOVER)),
+                           Paragraph(esc(group["title"], 60), style("pt", "SemiBold", 14, 18))]], colWidths=[CONTENT_W * 0.2, CONTENT_W * 0.8])
+            head.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+            if group["items"]:
+                rows = [[Paragraph(text, style("rh", "SemiBold", 10, color=SUBTLE)) for text in ("Action and expected outcome", "Owner")]]
+                for item in group["items"]:
+                    action = [Paragraph(esc(item["title"], 200), style("ra", "SemiBold", 11.5, 15))]
+                    if item["detail"]:
+                        action.append(Paragraph(esc(item["detail"], 700), style("rd", size=10.5, leading=14, color=MUTED, spaceBefore=3)))
+                    rows.append([action, Paragraph(esc(item["owner"], 120) or "—", style("ro", size=10.5, leading=14, color=MUTED))])
+                table = Table(rows, colWidths=[CONTENT_W * 0.74, CONTENT_W * 0.26], repeatRows=1)
+                table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                           ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                                           ("LEFTPADDING", (0, 0), (-1, -1), 16), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+                                           ("ROUNDEDCORNERS", [12, 12, 12, 12]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
+                # short phases stay in one piece; long ones may continue on the next page (header row repeats)
+                story += ([KeepTogether([head, table])] if len(group["items"]) <= 6 else [head, table]) + [Spacer(1, 14)]
+            else:
+                story += [head, Paragraph("No actions planned for this phase yet.", style("re", "Medium", 11, color=SUBTLE, spaceAfter=14))]
         if report["kpis"]:
-            story += [Spacer(1, 22), Paragraph("Current vs. 90-Day Targets", style("sub", "SemiBold", 17, 22, spaceAfter=12))]
-            kpi_cells = [card([[[Paragraph(esc(name, 60), style("kn", size=10.5, color=MUTED, spaceAfter=6)),
-                                 Paragraph(f'{esc(now, 24)} <font name="Inter-Regular" color="#6b6f76">→</font> <font color="#008650">{esc(target, 24)}</font>', style("kv", "SemiBold", 17, 21))]]],
-                              padding=14, radius=14) for name, now, target in report["kpis"]]
-            story += grid_of(kpi_cells, 4, 10)
+            rows = [[Paragraph(text, style("kh", "SemiBold", 11)) for text in ("Metric", "Baseline", "Target", "Unit / timeframe")]]
+            for kpi in report["kpis"]:
+                rows.append([Paragraph(esc(kpi["name"], 100), style("kn", "Medium", 11, 15)),
+                             Paragraph(esc(kpi["baseline"], 40), style("kb", size=11, leading=15)),
+                             Paragraph(esc(kpi["target"], 40), style("kt", "SemiBold", 11, 15, color=SUCCESS)),
+                             Paragraph(esc(kpi["unit"], 80) or "—", style("ku", size=10.5, leading=14, color=MUTED))])
+            table = Table(rows, colWidths=[CONTENT_W * width for width in (0.4, 0.16, 0.16, 0.28)], repeatRows=1)
+            table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                                       ("LEFTPADDING", (0, 0), (-1, -1), 16), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+                                       ("ROUNDEDCORNERS", [14, 14, 14, 14]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
+            story += [Spacer(1, 10), KeepTogether([Paragraph("Current vs. 90-Day Targets", style("sub", "SemiBold", 15, 19, spaceAfter=8)), table])]
 
     # 5. Closing page
     story += [NextPageTemplate("closing"), PageBreak()]
