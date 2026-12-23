@@ -53,9 +53,13 @@
             <ul class="submenu">
               {% if opportunities %}<li><a href="#TopOpportunities">Top Opportunities</a></li>{% endif %}
               <li><a href="#Overview">Overview</a></li>
+              <li><a href="#Scope">Scope &amp; Method</a></li>
               {% for section in sections %}<li><a href="#{{ section.anchor }}">{{ section.title }}</a></li>{% endfor %}
+              {% if search %}<li><a href="#SearchData">Search Data</a></li>{% endif %}
+              {% if standalone_competitors %}<li><a href="#Competitors">Competitors Reviewed</a></li>{% endif %}
               {% if scorecard %}<li><a href="#Scorecard">Scorecard by Area</a></li>{% endif %}
-              {% if roadmap_groups %}<li><a href="#Roadmap">Roadmap</a></li>{% endif %}
+              {% if roadmap_groups or kpis %}<li><a href="#Roadmap">Roadmap</a></li>{% endif %}
+              <li><a href="#Contact">Talk to Us</a></li>
             </ul>
           </li>
         </ul>
@@ -102,19 +106,10 @@
           <div class="card stat">
             <div class="label">{{ stat.label }}</div>
             <div class="value">{{ stat.value }}{% if stat.pill %} <span class="pill {{ stat.pill.cls }}">{{ stat.pill.text }}</span>{% endif %}</div>
+            {% if stat.note %}<div class="stat-note">{{ stat.note }}</div>{% endif %}
           </div>
           {% endfor %}
         </div>
-        {% if kpis %}
-        <div class="stats" style="margin-top:16px">
-          {% for kpi in kpis %}
-          <div class="card stat">
-            <div class="label">{{ kpi.name }}</div>
-            <div class="value">{{ kpi.value }} <span class="pill good">Target {{ kpi.target }}</span></div>
-          </div>
-          {% endfor %}
-        </div>
-        {% endif %}
         {% if overview_images %}{% include "audits/public_report_images.html" with images=overview_images %}{% endif %}
         {% if summary %}
         <div class="info">
@@ -128,45 +123,69 @@
       </div>
     </section>
 
+    <section class="section" id="Scope">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Scope &amp; Method</div>
+        <h2>Scope &amp; Method</h2>
+        <p class="lead">What this audit looked at, the data it used and how areas are scored.</p>
+        <div class="scope-grid" style="margin-top:64px">
+          <dl class="scope-list">
+            <dt>Target markets</dt><dd>{% if scope.markets %}{{ scope.markets }}{% else %}<span class="missing">Not provided</span>{% endif %}</dd>
+            <dt>Data sources &amp; tools</dt><dd>{% if scope.tools %}{{ scope.tools|join:", " }}{% else %}<span class="missing">Not provided</span>{% endif %}</dd>
+            <dt>Date range analysed</dt><dd>{% if scope.date_range %}{{ scope.date_range }}{% else %}<span class="missing">Not provided</span>{% endif %}</dd>
+            <dt>Areas audited</dt><dd>{% if scope.areas %}{{ scope.areas|join:", " }}{% else %}—{% endif %}</dd>
+            {% if scope.not_covered %}
+            <dt>Not covered in this audit</dt>
+            <dd>{% for item in scope.not_covered %}<div class="not-covered-item"><strong>{{ item.title }}</strong>{% if item.reason %} — {{ item.reason }}{% endif %}</div>{% endfor %}</dd>
+            {% endif %}
+          </dl>
+          <div class="score-key">
+            <h3>How Areas Are Scored</h3>
+            {% for band in score_bands %}
+            <div class="score-band"><strong>{{ band.band }}</strong><span class="pill {{ band.cls }}">{{ band.label }}</span><p>{{ band.meaning }}</p></div>
+            {% endfor %}
+            <p class="score-key-note">Overall score is the average of the scored areas.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     {% for section in sections %}
     <section class="section{% if section.alt %} alt{% endif %}" id="{{ section.anchor }}">
       <div class="container">
-        <div class="eyebrow">{{ audit_type }} / Finding {{ section.number }} · {{ section.title }}</div>
-        <h2>{{ section.title }}{% if section.score is not None %}<span class="pill {{ section.score_pill.cls }} score-pill">Score {{ section.score }}/100</span>{% endif %}</h2>
+        <div class="eyebrow">{{ audit_type }} / Area {{ section.number }}</div>
+        <h2>{{ section.title }}{% if section.score is not None %}<span class="pill {{ section.score_pill.cls }} score-pill">{{ section.score }}/100 · {{ section.score_pill.text }}</span>{% else %}<span class="pill low score-pill">Not scored</span>{% endif %}</h2>
         {% if section.notes %}<p class="lead">{{ section.notes }}</p>{% endif %}
 
+        {% if section.benchmark %}
+        <div class="info">
+          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM11 11V17H13V11H11ZM11 7V9H13V7H11Z" fill="#0E2EC9"/></svg></div>
+          <div>
+            <h3>Benchmark</h3>
+            <p>{{ section.benchmark }}</p>
+          </div>
+        </div>
+        {% endif %}
+
         {% if section.findings %}
-        <div class="finding-list" style="margin-top:64px">
+        <h3 class="subhead" style="margin-top:48px">{{ section.findings|length }} Finding{{ section.findings|length|pluralize }}</h3>
+        <div class="finding-list">
           {% for finding in section.findings %}
-          <div class="card finding">
-            <div>
-              <h3>{{ finding.title }}</h3>
-              {% if finding.text %}<p>{{ finding.text }}</p>{% endif %}
-            </div><span class="pill {{ finding.pill }}">{{ finding.label }}</span>
+          <div class="card finding-card">
+            <div class="finding-head"><h3>{{ finding.title }}</h3><span class="pill {{ finding.pill }}">{{ finding.label }}</span></div>
+            <div class="finding-parts">
+              {% for part in finding.parts %}<div class="finding-part{% if forloop.first %} wide{% endif %}"><div class="part-label">{{ part.label }}</div><p>{{ part.text }}</p></div>{% endfor %}
+            </div>
           </div>
           {% endfor %}
         </div>
+        {% else %}
+        <p class="empty-note" style="margin-top:32px">No findings were logged for this area.</p>
         {% endif %}
 
-        {% if section.why or section.benchmark %}
-        <div class="info">
-          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM11 15V17H13V15H11ZM13 13.3551C14.4457 12.9248 15.5 11.5855 15.5 10C15.5 8.067 13.933 6.5 12 6.5C10.302 6.5 8.88637 7.70919 8.56731 9.31346L10.5288 9.70577C10.6656 9.01823 11.2723 8.5 12 8.5C12.8284 8.5 13.5 9.17157 13.5 10C13.5 10.8284 12.8284 11.5 12 11.5C11.4477 11.5 11 11.9477 11 12.5V14H13V13.3551Z" fill="#0E2EC9"/></svg></div>
-          <div>
-            <h3>Why It Matters?</h3>
-            {% if section.benchmark %}<p><strong>{{ section.benchmark }}</strong></p>{% endif %}
-            {% if section.why %}<ol>{% for item in section.why %}<li>{{ item }}</li>{% endfor %}</ol>{% endif %}
-          </div>
-        </div>
-        {% endif %}
-
-        {% if section.actions %}
-        <div class="info action">
-          <div><svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M11 5.07089C7.93431 5.5094 5.5094 7.93431 5.07089 11H7V13H5.07089C5.5094 16.0657 7.93431 18.4906 11 18.9291V17H13V18.9291C16.0657 18.4906 18.4906 16.0657 18.9291 13H17V11H18.9291C18.4906 7.93431 16.0657 5.5094 13 5.07089V7H11V5.07089ZM3.05493 11C3.51608 6.82838 6.82838 3.51608 11 3.05493V1H13V3.05493C17.1716 3.51608 20.4839 6.82838 20.9451 11H23V13H20.9451C20.4839 17.1716 17.1716 20.4839 13 20.9451V23H11V20.9451C6.82838 20.4839 3.51608 17.1716 3.05493 13H1V11H3.05493ZM15 12C15 13.6569 13.6569 15 12 15C10.3431 15 9 13.6569 9 12C9 10.3431 10.3431 9 12 9C13.6569 9 15 10.3431 15 12Z" fill="#0E2EC9"/></svg></div>
-          <div>
-            <h3>Recommended Action</h3>
-            {% if section.actions|length == 1 %}<p style="margin-bottom: 0;">{{ section.actions.0 }}</p>{% else %}<ul>{% for item in section.actions %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
-          </div>
-        </div>
+        {% if section.competitors %}
+        <h3 class="subhead" style="margin-top:48px">Competitors Reviewed</h3>
+        {% include "audits/public_report_competitors.html" with competitors=section.competitors %}
         {% endif %}
 
         {% include "audits/public_report_images.html" with images=section.images %}
@@ -174,23 +193,84 @@
     </section>
     {% endfor %}
 
+    {% if search %}
+    <section class="section{% if sections|length|divisibleby:2 %}{% else %} alt{% endif %}" id="SearchData">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Search data</div>
+        <h2>Search Data</h2>
+        <p class="lead">Figures from the audit tools for the date range analysed.</p>
+        {% if search.crawl or search.structured_data %}
+        <h3 class="subhead" style="margin-top:64px">Technical Crawl Summary</h3>
+        <div class="data-grid">{% for item in search.crawl %}<div class="card data-card"><div class="label">{{ item.label }}</div><div class="value">{{ item.value }}</div></div>{% endfor %}</div>
+        {% if search.structured_data %}<p class="data-note"><strong>Structured data:</strong> {{ search.structured_data }}</p>{% endif %}
+        {% if search.crawl_notes %}<p class="data-note">{{ search.crawl_notes }}</p>{% endif %}
+        {% endif %}
+        {% if search.backlinks or search.unnatural_links %}
+        <h3 class="subhead" style="margin-top:48px">Backlinks &amp; Authority</h3>
+        <div class="data-grid">{% for item in search.backlinks %}<div class="card data-card"><div class="label">{{ item.label }}</div><div class="value">{{ item.value }}</div></div>{% endfor %}</div>
+        {% if search.unnatural_links %}<p class="data-note"><strong>Unnatural or toxic links:</strong> {{ search.unnatural_links }}</p>{% endif %}
+        {% if search.backlink_notes %}<p class="data-note">{{ search.backlink_notes }}</p>{% endif %}
+        {% endif %}
+        {% if search.keywords %}
+        <h3 class="subhead" style="margin-top:48px">Keywords</h3>
+        {% if search.keywords.movers %}
+        <p class="data-sub">Biggest gains and losses</p>
+        <div class="card table-card table-scroll"><table>
+          <thead><tr><th>Query or page</th><th>Before</th><th>After</th><th>Metric</th></tr></thead>
+          <tbody>{% for row in search.keywords.movers %}<tr><td>{{ row.item }}</td><td>{{ row.before|default:"—" }}</td><td>{{ row.after|default:"—" }}</td><td>{{ row.metric|default:"—" }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+        {% endif %}
+        {% if search.keywords.rankings %}
+        <p class="data-sub" style="margin-top:24px">Rankings for priority keywords</p>
+        <div class="card table-card table-scroll"><table>
+          <thead><tr><th>Keyword</th><th>Position</th><th>Ranking page</th></tr></thead>
+          <tbody>{% for row in search.keywords.rankings %}<tr><td>{{ row.keyword }}</td><td>{{ row.position|default:"—" }}</td><td>{{ row.page|default:"—" }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+        {% endif %}
+        {% if search.keywords.notes %}<p class="data-note">{{ search.keywords.notes }}</p>{% endif %}
+        {% endif %}
+      </div>
+    </section>
+    {% endif %}
+
+    {% if standalone_competitors %}
+    <section class="section" id="Competitors">
+      <div class="container">
+        <div class="eyebrow">{{ audit_type }} / Competitors</div>
+        <h2>Competitors Reviewed</h2>
+        <div style="margin-top:64px">{% include "audits/public_report_competitors.html" with competitors=standalone_competitors %}</div>
+      </div>
+    </section>
+    {% endif %}
+
     {% if scorecard %}
-    <section class="section{% if sections|length|divisibleby:2 %}{% else %} alt{% endif %}" id="Scorecard">
+    <section class="section alt" id="Scorecard">
       <div class="container">
         <div class="eyebrow">{{ audit_type }} / Scorecard</div>
         <h2>How Each Area Scored</h2>
-        <p class="lead">Scores come from the assessment of each area; findings are the issues recorded for it.</p>
+        <p class="lead">Scores come from the assessment of each area; findings are the issues recorded for it. Overall score is the average of the scored areas.</p>
         <div class="card table-card" style="margin-top:64px">
           <table>
-            <thead><tr><th>Area</th><th>Score</th><th>Findings</th><th>Highest priority</th></tr></thead>
+            <thead><tr><th>Area</th><th>Score</th><th>Rating</th><th>Findings</th><th>Most urgent</th></tr></thead>
             <tbody>
-              {% for module in scorecard %}
-              <tr>
-                <td>{{ module.title }}</td>
-                <td>{% if module.score is not None %}{{ module.score }}/100{% else %}—{% endif %}</td>
-                <td>{{ module.finding_count }}</td>
-                <td>{% if module.findings %}<span class="pill {{ module.findings.0.pill }}">{{ module.findings.0.label }}</span>{% else %}—{% endif %}</td>
+              {% for row in scorecard %}
+              {% if row.not_covered %}
+              <tr class="not-covered-row">
+                <td>{{ row.title }}{% if row.reason %}<div class="row-reason">{{ row.reason }}</div>{% endif %}</td>
+                <td>—</td>
+                <td><span class="pill low">Not covered in this audit</span></td>
+                <td>—</td>
+                <td>—</td>
               </tr>
+              {% else %}
+              <tr>
+                <td>{{ row.title }}</td>
+                <td>{% if row.score is not None %}{{ row.score }}/100{% else %}—{% endif %}</td>
+                <td>{% if row.rating %}<span class="pill {{ row.rating.cls }}">{{ row.rating.text }}</span>{% else %}<span class="pill low">Not scored</span>{% endif %}</td>
+                <td>{{ row.finding_count }}</td>
+                <td>{% if row.top %}<span class="pill {{ row.top.pill }}">{{ row.top.label }}</span>{% else %}—{% endif %}</td>
+              </tr>
+              {% endif %}
               {% endfor %}
             </tbody>
           </table>
@@ -199,12 +279,13 @@
     </section>
     {% endif %}
 
-    {% if roadmap_groups %}
+    {% if roadmap_groups or kpis %}
     <section class="section" id="Roadmap">
       <div class="container">
         <div class="eyebrow">{{ audit_type }} / Roadmap</div>
         <h2>From Audit Findings to Growth</h2>
-        <p class="lead">A simple plan to fix the basics first, then build on them.</p>
+        <p class="lead">A 90-day plan in three phases, with an owner for each action.</p>
+        {% if roadmap_groups %}
         <div style="margin-top:64px">
           {% for group in roadmap_groups %}
           <div style="font-size: 16px; line-height: 22px; margin: {% if forloop.first %}0 0 16px{% else %}16px 0{% endif %};"><strong>{{ group.heading }}</strong></div>
@@ -213,15 +294,26 @@
             <div class="timeline-body">
               <div class="card timeline-card">
                 <div class="timeline-head">
-                  <div><h3>{{ group.title }}</h3><h4>{{ group.subtitle }}</h4></div>
-                  {% if group.pill %}<div><span class="pill {{ group.pill.cls }}">{{ group.pill.text }}</span></div>{% endif %}
+                  <div><h3>{{ group.title }}</h3>{% if group.subtitle %}<h4>{{ group.subtitle }}</h4>{% endif %}</div>
                 </div>
-                <ul>{% for item in group.items %}<li>{{ item }}</li>{% endfor %}</ul>
+                {% if group.items %}
+                <ul class="roadmap-list">{% for item in group.items %}<li><div class="roadmap-item"><div><strong>{{ item.title }}</strong>{% if item.detail %}<span>{{ item.detail }}</span>{% endif %}</div>{% if item.owner %}<em>{{ item.owner }}</em>{% endif %}</div></li>{% endfor %}</ul>
+                {% else %}
+                <p class="empty-note" style="margin:16px 0 0">No actions planned for this phase yet.</p>
+                {% endif %}
               </div>
             </div>
           </div>
           {% endfor %}
         </div>
+        {% endif %}
+        {% if kpis %}
+        <h3 class="subhead" style="margin-top:64px">Current vs. 90-Day Targets</h3>
+        <div class="card table-card table-scroll"><table>
+          <thead><tr><th>Metric</th><th>Baseline</th><th>Target</th><th>Unit / timeframe</th></tr></thead>
+          <tbody>{% for kpi in kpis %}<tr><td>{{ kpi.name }}</td><td>{{ kpi.baseline }}</td><td class="target">{{ kpi.target }}</td><td>{{ kpi.unit|default:"—" }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+        {% endif %}
       </div>
     </section>
     {% endif %}
@@ -230,7 +322,18 @@
       <div class="container">
         <div class="eyebrow" style="color:#03d5b2">About this report</div>
         <h2>Prepared by Virtual Employee</h2>
-        <p class="lead">{{ audit_type }} for {{ client }}{% if version_label %}, version {{ version_label }}{% endif %}, {{ report_date|date:"F j, Y" }}.</p>
+        <p class="lead">Our team can take this plan from findings to results. Let's agree the first 30 days together.</p>
+        <div class="contact-grid" id="Contact">
+          <div class="contact-card">
+            <div class="contact-label">Talk to us</div>
+            <p>Email <a href="mailto:{{ contact_email }}?subject={{ client|urlencode }}%20%E2%80%93%20{{ audit_type|urlencode }}">{{ contact_email }}</a> to agree the first 30 days.</p>
+            <ul class="contact-phones">{% for phone in contact_phones %}<li><span>{{ phone.country }}</span><a href="tel:{{ phone.dial }}">{{ phone.shown }}</a></li>{% endfor %}</ul>
+          </div>
+          <div class="contact-card">
+            <p><strong>{{ audit_type }} for {{ client }}</strong></p>
+            <p class="contact-muted">{% if version_label %}Version {{ version_label }} · {% endif %}{{ report_date|date:"F j, Y" }}. This report reflects the AuditPulse record for {{ client }}.</p>
+          </div>
+        </div>
         <div class="report-footer">
           {% if creator %}Prepared by {{ creator }}{% endif %}{% if creator and manager %} · {% endif %}{% if manager %}Reporting manager: {{ manager }}{% endif %}
           <br>AuditPulse is a product of Virtual Employee · <a href="https://www.virtualemployee.com" target="_blank" rel="noopener" style="color:inherit">virtualemployee.com</a>

@@ -1,0 +1,12 @@
+        <div class="card table-card table-scroll"><table>
+          <thead><tr><th>Competitor</th><th>Website</th><th>Comparison notes</th></tr></thead>
+          <tbody>
+            {% for competitor in competitors %}
+            <tr>
+              <td><strong>{{ competitor.name }}</strong></td>
+              <td>{% if competitor.url %}<a href="{{ competitor.url }}" target="_blank" rel="noopener noreferrer">{{ competitor.url|cut:"https://"|cut:"http://"|cut:"www." }}</a>{% else %}—{% endif %}</td>
+              <td class="wrap">{{ competitor.notes|default:"—" }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table></div>

@@ -722,6 +722,21 @@ class AuditWorkflowTests(APITestCase):
         self.assertEqual(context["research"]["crawl"], {"indexed": "1,240", "broken_links": "18"})
         self.assertNotIn("backlinks", context["research"])
 
+        # The HTML client report shows the same scope, coverage, data and contact details as the PDF
+        from uuid import uuid4
+        audit.share_token = uuid4()
+        audit.save(update_fields=["share_token"])
+        self.client.force_authenticate(user=None)
+        html = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+        for text in ("USA, UK", "Google Search Console, Screaming Frog", "01 Sep 2026 – 30 Nov 2026", "Not covered in this audit",
+                     "No paid campaigns running", "How Areas Are Scored", "Overall score is the average of the scored areas.",
+                     "Technical Crawl Summary", "hire php developer", "sales@virtualemployee.com", "+44 1691 887766", "Area 01"):
+            self.assertIn(text, html)
+        self.assertNotIn("Backlinks &amp; Authority", html)
+        self.assertNotIn("Finding 01", html)
+        cover = html.split('class="cover-sub">', 1)[1].split("</div>", 1)[0]
+        self.assertNotIn("Paid media", cover)
+
     def test_pdf_report_for_an_empty_audit(self):
         from .views import render_report_pdf, snapshot_audit
 

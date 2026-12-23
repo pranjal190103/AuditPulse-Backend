@@ -442,10 +442,17 @@ def draw_cover(canvas, report):
     canvas.setFillColor(white)
     canvas.setFont("Inter-SemiBold", 15)
     canvas.drawString(x, 128, report["client"][:60])
+    line_y = 109
+    if report.get("industry"):
+        canvas.setFillColor(HexColor("#9fb5b2"))
+        canvas.setFont("Inter-Regular", 12)
+        canvas.drawString(x, line_y, report["industry"][:60])
+        canvas.setFillColor(white)
+        line_y -= 18
     if report["domain"]:
         canvas.setFont("Inter-Regular", 12)
-        canvas.drawString(x, 109, report["domain"][:60] + "  ↗")
-        canvas.linkURL(report["website"], (x, 104, x + pdfmetrics.stringWidth(report["domain"][:60] + "  ↗", "Inter-Regular", 12), 120), relative=0)
+        canvas.drawString(x, line_y, report["domain"][:60] + "  ↗")
+        canvas.linkURL(report["website"], (x, line_y - 5, x + pdfmetrics.stringWidth(report["domain"][:60] + "  ↗", "Inter-Regular", 12), line_y + 11), relative=0)
     meta = [f"{report['report_date']:%B %d, %Y}"]
     if report["version_label"]:
         meta.append(report["version_label"])
@@ -619,9 +626,13 @@ def build_pdf(report):
         story.append(Spacer(1, 4))
         if area["findings"]:
             count = len(area["findings"])
-            story.append(Paragraph(f"{count} Finding{'s' if count != 1 else ''}", style("fh", "SemiBold", 15, 20, spaceAfter=8)))
-            for finding in area["findings"]:
-                story += [finding_card(st, finding, CONTENT_W), Spacer(1, 10)]
+            heading = Paragraph(f"{count} Finding{'s' if count != 1 else ''}", style("fh", "SemiBold", 15, 20, spaceAfter=8))
+            for index, finding in enumerate(area["findings"]):
+                card_flow = finding_card(st, finding, CONTENT_W)
+                # the "N Findings" heading always moves with the first card
+                if index == 0:  # one block: a nested keep-together block misjudges the space left
+                    card_flow = KeepTogether([heading] + list(card_flow._content))
+                story += [card_flow, Spacer(1, 10)]
         else:
             story.append(no_findings)
         if area["key"] == "competitors" and report["competitors"]:
