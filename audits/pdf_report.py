@@ -332,6 +332,31 @@ def data_table(headings, rows, widths):
     return table
 
 
+CHECK_PILLS = {"pass": ("Pass", SUCCESS, white), "partly": ("Partly", WARNING, WARNING_TEXT), "fail": ("Fail", DANGER, white)}
+SCORING_METHOD = ["Each area is scored on 5 checks: Pass = 20, Partly = 10, Fail = 0, adding up to 100.",
+                  "An open High or Critical finding caps the area at 69, so it can't show as Good.",
+                  "Overall score is the average of the scored areas."]
+
+
+def checks_table(area):
+    """The 5 checks behind an area's score, with each result and its points."""
+    rows = [[Paragraph(text, style("ckh", "SemiBold", 10.5, 14)) for text in ("Score check", "Result", "Points")]]
+    for index, check in enumerate(area["checks"], start=1):
+        label, bg, fg = CHECK_PILLS.get(check["result"], ("Not checked", BORDER, INK))
+        rows.append([Paragraph(f"{index}. {esc(check['label'], 160)}", style("ckl", size=10.5, leading=14)), Pill(label, bg, fg),
+                     Paragraph("—" if check["points"] is None else str(check["points"]), style("ckp", "Medium", 10.5, 14))])
+    total = area["score_base"]
+    rows.append([Paragraph("Total" + (" (capped at 69: open High or Critical finding)" if area["score_capped"] else ""), style("ckt", "SemiBold", 10.5, 14)),
+                 "", Paragraph(f"{area['score']}/100" if area["score"] is not None else (str(total) if total is not None else "—"), style("ckts", "SemiBold", 10.5, 14))])
+    table = Table(rows, colWidths=[CONTENT_W * 0.70, CONTENT_W * 0.17, CONTENT_W * 0.13])
+    table.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                               ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 14), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+                               ("ROUNDEDCORNERS", [12, 12, 12, 12]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7")),
+                               ("BACKGROUND", (0, -1), (-1, -1), HexColor("#f6f7f7")), ("SPAN", (0, -1), (1, -1))]))
+    return KeepTogether([table])
+
+
 def competitor_table(competitors):
     head = [Paragraph(text, style("cth", "SemiBold", 11)) for text in ("Competitor", "Website", "Comparison notes")]
     rows = [head]
@@ -586,8 +611,9 @@ def build_pdf(report):
     bands = Table(band_rows, colWidths=[62, 88, CONTENT_W * 0.42 - 150 - 36])
     bands.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 6),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LINEBELOW", (0, 0), (-1, -2), 0.6, BORDER)]))
-    key = card([[[Paragraph("How Areas Are Scored", style("skh", "SemiBold", 14, 18, color=INFO_HOVER, spaceAfter=8)), bands,
-                  Paragraph("Overall score is the average of the scored areas.", style("ska", "Medium", 10.5, 14, color=INK, spaceBefore=10))]]],
+    method = [Paragraph(line, style(f"ska{index}", "Medium" if index == 0 else "Regular", 10.5, 14, color=INK, spaceBefore=8 if index == 0 else 3))
+              for index, line in enumerate(SCORING_METHOD)]
+    key = card([[[Paragraph("How Areas Are Scored", style("skh", "SemiBold", 14, 18, color=INFO_HOVER, spaceAfter=8)), bands] + method]],
                bg=INFO_LIGHT, border=HexColor("#b9c3ee"), padding=18, radius=16)
     columns = Table([[left, key]], colWidths=[CONTENT_W * 0.56, CONTENT_W * 0.44])
     columns.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 24), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
@@ -613,6 +639,8 @@ def build_pdf(report):
             side.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                       ("RIGHTPADDING", (0, 0), (0, 0), 18), ("RIGHTPADDING", (1, 0), (1, 0), 0), ("TOPPADDING", (0, 0), (-1, -1), 0)]))
             story.append(side)
+            if area["checks"]:
+                story += [Spacer(1, 12), checks_table(area)]
             if area["key"] == "competitors" and report["competitors"]:
                 story += [Spacer(1, 14), KeepTogether([Paragraph("Competitors Reviewed", style("cmh", "SemiBold", 15, 20, spaceAfter=8)),
                                                        competitor_table(report["competitors"])])]
@@ -623,6 +651,8 @@ def build_pdf(report):
             story.append(Paragraph(esc(area["notes"], 3000), note_style))
         if area["benchmark"]:
             story += [info_box("Benchmark", [area["benchmark"]], limit=1500, padding=14), Spacer(1, 10)]
+        if area["checks"]:
+            story += [checks_table(area), Spacer(1, 14)]
         story.append(Spacer(1, 4))
         if area["findings"]:
             count = len(area["findings"])

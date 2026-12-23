@@ -1149,3 +1149,12 @@ td a { color: var(--info-hover); }
   .roadmap-item { flex-direction: column; gap: 4px; }
 }
 @media print { .finding-card, .data-card, .score-key, .contact-card { break-inside: avoid; } }
+
+/* ---- v3.4: score checks ---- */
+.score-method { margin: 16px 0 0; padding-left: 20px; font-size: 16px; line-height: 22px; }
+.score-method li:first-child { font-weight: 500; }
+.score-method li + li { margin-top: 4px; color: var(--muted); }
+.checks-card { margin-top: 24px; }
+.checks-card td.wrap { min-width: 0; }
+.checks-total td { background: #f6f7f7; }
+.cap-note { color: var(--dangerText); font-size: 14px; font-weight: 400; margin-left: 8px; white-space: normal; }

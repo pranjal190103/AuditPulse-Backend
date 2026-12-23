@@ -10,6 +10,7 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from .scoring import checks_total, clean_checks, effective_score, labels_for
 from .catalog import ENGAGEMENT_PACKAGES, MODULE_CATALOG, RESEARCH_FIELDS
 from .models import ALLOWED_EVIDENCE_EXTENSIONS, Audit, AuditModule, AuditVersion, Evidence, Finding
 
@@ -97,15 +98,25 @@ class RegisterSerializer(serializers.Serializer):
 
 class AuditModuleSerializer(serializers.ModelSerializer):
     evidence_count = serializers.IntegerField(source="evidence.count", read_only=True)
+    checks = serializers.JSONField(required=False)
+    check_labels = serializers.SerializerMethodField()
+    score = serializers.SerializerMethodField()
 
     class Meta:
         model = AuditModule
         fields = [
             "id", "key", "title", "category", "required", "status", "evidence_note",
             "assessment_score", "assessment_notes", "benchmark_notes", "not_covered", "not_covered_reason",
-            "evidence_count", "position",
+            "checks", "check_labels", "score", "evidence_count", "position",
         ]
         read_only_fields = ["id", "key", "title", "category", "required", "position"]
+
+    def get_check_labels(self, obj):
+        return labels_for(obj.key)
+
+    def get_score(self, obj):
+        """The score shown everywhere: from the 5 checks (capped at 69 with an open High/Critical finding) or typed in."""
+        return effective_score(obj.key, obj.assessment_score, obj.checks, obj.findings.all(), obj.not_covered)
 
     def validate_assessment_score(self, value):
         if value is not None and not 0 <= value <= 100:
@@ -113,6 +124,16 @@ class AuditModuleSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        key = getattr(self.instance, "key", "")
+        if "checks" in attrs:
+            try:
+                attrs["checks"] = clean_checks(key, attrs["checks"])
+            except ValueError as error:
+                raise serializers.ValidationError({"checks": str(error)}) from error
+        checks = attrs.get("checks", getattr(self.instance, "checks", None) or {})
+        total = checks_total(key, checks)
+        if total is not None:
+            attrs["assessment_score"] = total  # all 5 checks ticked: the score is calculated, not typed
         not_covered = attrs.get("not_covered", getattr(self.instance, "not_covered", False))
         if not_covered:
             reason = str(attrs.get("not_covered_reason", getattr(self.instance, "not_covered_reason", "")) or "").strip()
@@ -120,6 +141,7 @@ class AuditModuleSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"not_covered_reason": "Add a one-line reason why this area was not covered."})
             attrs["not_covered_reason"] = reason
             attrs["assessment_score"] = None  # an area that wasn't covered has no score
+            attrs["checks"] = {}
         status = attrs.get("status", getattr(self.instance, "status", None))
         if status == AuditModule.Status.COMPLETE:
             evidence = self.instance.evidence if self.instance is not None else None
@@ -411,6 +433,13 @@ class AuditSerializer(serializers.ModelSerializer):
         for kpi in value.get("kpis", []):
             if not isinstance(kpi, dict) or not str(kpi.get("name", "")).strip():
                 raise serializers.ValidationError("Each roadmap KPI needs a name.")
+            # "lower" is for targets like server response time; timeframe is the deadline in days
+            kpi["direction"] = "lower" if kpi.get("direction") == "lower" else "higher"
+            kpi["timeframe"] = str(kpi.get("timeframe") or "") if str(kpi.get("timeframe") or "") in {"30", "60", "90"} else ""
+        kpi_names = {str(kpi.get("name", "")).strip() for kpi in value.get("kpis", [])}
+        for item in value.get("items", []):
+            linked = str(item.get("kpi") or "").strip()
+            item["kpi"] = linked if linked in kpi_names else ""  # optional link to the target this action works towards
         return value
 
     def validate_delivery_data(self, value):

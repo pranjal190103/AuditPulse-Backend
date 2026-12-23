@@ -92,6 +92,8 @@ class AuditModule(models.Model):
     # An area left out of this audit: shown only in the scorecard as "Not covered in this audit"
     not_covered = models.BooleanField(default=False)
     not_covered_reason = models.CharField(max_length=240, blank=True)
+    # Pass / Partly / Fail for each of the area's 5 checks: {"1": "pass", "2": "partly", ...} (see scoring.py)
+    checks = models.JSONField(default=dict, blank=True)
     position = models.PositiveSmallIntegerField(default=0)
 
     class Meta:

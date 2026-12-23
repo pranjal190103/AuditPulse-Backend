@@ -737,6 +737,64 @@ class AuditWorkflowTests(APITestCase):
         cover = html.split('class="cover-sub">', 1)[1].split("</div>", 1)[0]
         self.assertNotIn("Paid media", cover)
 
+    def test_area_score_comes_from_five_checks_with_cap(self):
+        from .views import build_pdf_context, snapshot_audit
+
+        audit = self.make_reportable_audit()  # seo area: typed score 58, open Critical and High findings
+        module = audit.modules.get(key="seo")
+        module.status = AuditModule.Status.IN_PROGRESS  # "complete" needs evidence, which this test doesn't add
+        module.save(update_fields=["status"])
+        self.sign_in()
+        url = f"/api/modules/{module.id}/"
+        typed = self.client.get(url).data
+        self.assertEqual(typed["score"]["source"], "typed")
+        self.assertEqual(typed["score"]["score"], 58)
+        self.assertEqual(len(typed["check_labels"]), 5)
+        self.assertEqual(self.client.patch(url, {"checks": {"6": "pass"}}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"checks": {"1": "great"}}, format="json").status_code, 400)
+        partial = self.client.patch(url, {"checks": {"1": "pass", "2": "pass"}}, format="json").data
+        self.assertEqual(partial["score"]["score"], 58)  # typed score kept until all 5 are ticked
+        full = self.client.patch(url, {"checks": {"1": "pass", "2": "pass", "3": "fail", "4": "pass", "5": "partly"}}, format="json").data
+        self.assertEqual(full["assessment_score"], 70)
+        self.assertEqual(full["score"], {"score": 69, "base": 70, "source": "checks", "capped": True, "cap_finding": True})
+        audit.findings.filter(priority__in=["critical", "high"]).update(status="done")
+        self.assertEqual(self.client.get(url).data["score"]["score"], 70)  # no open High/Critical: no cap
+        audit.findings.filter(priority="critical").update(status="open")
+        area = build_pdf_context(snapshot_audit(audit))["areas"][0]
+        self.assertEqual(area["score"], 69)
+        self.assertTrue(area["score_capped"])
+        self.assertEqual([check["points"] for check in area["checks"]], [20, 20, 0, 20, 10])
+        cleared = self.client.patch(url, {"not_covered": True, "not_covered_reason": "Out of scope"}, format="json").data
+        self.assertEqual(cleared["checks"], {})
+        self.assertIsNone(cleared["score"]["score"])
+
+    def test_report_warnings(self):
+        audit = self.make_reportable_audit()
+        AuditModule.objects.create(audit=audit, key="social", title="Social & community", category="EARNED CHANNELS", assessment_score=55)
+        AuditModule.objects.create(audit=audit, key="paid", title="Paid media", category="PAID CHANNELS")
+        unscored = AuditModule.objects.create(audit=audit, key="content", title="Content & brand", category="OWNED CHANNELS")
+        Finding.objects.create(audit=audit, module=unscored, title="No guides", evidence="e", impact="i", recommendation="r")
+        self.sign_in()
+        saved = self.client.patch(f"/api/audits/{audit.id}/", {"roadmap_data": {
+            "kpis": [{"name": "Organic clicks", "baseline": "2,390", "target": "1,710", "unit": "Clicks per month"},
+                     {"name": "Server response", "baseline": "1.9s", "target": "Under 0.8s", "direction": "lower", "timeframe": "30"},
+                     {"name": "Bad", "baseline": "1", "target": "2", "direction": "sideways", "timeframe": "45"}],
+            "items": [{"title": "Fix server response", "phase": "Days 61\u201390", "owner": "Dev", "description": "TTFB under 0.8s", "kpi": "Server response"},
+                      {"title": "Write guides", "phase": "Days 1\u201330", "kpi": "Nope"}]}}, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        kpis = saved.data["roadmap_data"]["kpis"]
+        self.assertEqual((kpis[2]["direction"], kpis[2]["timeframe"]), ("higher", ""))
+        self.assertEqual(saved.data["roadmap_data"]["items"][1]["kpi"], "")
+        texts = " | ".join(item["text"] for item in self.client.get(f"/api/audits/{audit.id}/warnings/").data["warnings"])
+        self.assertIn("Scope & Method is missing the target markets, tools used, date range", texts)  # 4
+        self.assertIn("Organic clicks", texts)  # 1: target below baseline
+        self.assertNotIn('"Server response": the target', texts)  # lower is better: 0.8 < 1.9 is fine
+        self.assertIn("Content & brand: has 1 finding but no score", texts)  # 2
+        self.assertIn("Social & community: scored 55/100 but has no findings", texts)  # 3
+        self.assertIn('Action "Write guides": no owner or expected outcome', texts)  # 5
+        self.assertIn('is planned for days 61\u201390, but its target "Server response" is due in 30 days', texts)  # 6
+        self.assertIn("Paid media: shows as not covered, but has no reason", texts)  # 7
+
     def test_pdf_report_for_an_empty_audit(self):
         from .views import render_report_pdf, snapshot_audit
 

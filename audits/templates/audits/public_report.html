@@ -144,7 +144,7 @@
             {% for band in score_bands %}
             <div class="score-band"><strong>{{ band.band }}</strong><span class="pill {{ band.cls }}">{{ band.label }}</span><p>{{ band.meaning }}</p></div>
             {% endfor %}
-            <p class="score-key-note">Overall score is the average of the scored areas.</p>
+            <ul class="score-method">{% for line in scoring_method %}<li>{{ line }}</li>{% endfor %}</ul>
           </div>
         </div>
       </div>
@@ -165,6 +165,16 @@
             <p>{{ section.benchmark }}</p>
           </div>
         </div>
+        {% endif %}
+
+        {% if section.checks %}
+        <div class="card table-card table-scroll checks-card"><table>
+          <thead><tr><th>Score check</th><th>Result</th><th>Points</th></tr></thead>
+          <tbody>
+            {% for check in section.checks %}<tr><td class="wrap">{{ forloop.counter }}. {{ check.label }}</td><td><span class="pill {{ check.cls }}">{{ check.result_label }}</span></td><td>{% if check.points is not None %}{{ check.points }}{% else %}—{% endif %}</td></tr>{% endfor %}
+            <tr class="checks-total"><td colspan="2"><strong>Total</strong>{% if section.score_capped %} <span class="cap-note">capped at {{ score_cap }}: open High or Critical finding (checks add up to {{ section.score_base }})</span>{% endif %}</td><td><strong>{% if section.score is not None %}{{ section.score }}/100{% else %}—{% endif %}</strong></td></tr>
+          </tbody>
+        </table></div>
         {% endif %}
 
         {% if section.findings %}

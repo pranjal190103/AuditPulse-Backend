@@ -47,6 +47,7 @@ from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 from .site_capture import CAPTURE_NOTE, CAPTURE_PREFIX, CaptureError, capture_site, is_captured_evidence
 from .pdf_report import DANGER as PDF_DANGER, build_pdf, image_reader, score_pill as pdf_score_pill
 from reportlab.lib.colors import white as PDF_WHITE
+from .scoring import CHECK_LABELS, CHECK_POINTS, SCORE_CAP, effective_score, labels_for
 from .serializers import (
     AuditModuleSerializer,
     AuditSerializer,
@@ -317,6 +318,11 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         return Response(self.get_serializer(audit).data)
 
     @action(detail=True, methods=["get"])
+    def warnings(self, request, pk=None):
+        """Things to check before the report goes out. Warnings only: saving a version still works."""
+        return Response({"warnings": build_report_warnings(self.get_object())})
+
+    @action(detail=True, methods=["get"])
     def report(self, request, pk=None):
         audit = self.get_object()
         return build_audit_report(audit)
@@ -574,6 +580,105 @@ def display_name(user):
     return user.get_full_name() or user.email or user.get_username()
 
 
+PHASE_END_DAY = {"Days 1\u201330": 30, "Days 31\u201360": 60, "Days 61\u201390": 90}
+
+
+def first_number(text):
+    """'2,390' -> 2390.0, 'Under 0.8s' -> 0.8; None when there is no number."""
+    import re
+
+    match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(text or ""))
+    return float(match.group().replace(",", "")) if match else None
+
+
+def kpi_days(kpi):
+    """Deadline of a target in days: the timeframe chosen in the app, or '... 60 days' written in its unit."""
+    import re
+
+    if str(kpi.get("timeframe") or "") in {"30", "60", "90"}:
+        return int(kpi["timeframe"])
+    match = re.search(r"(\d+)\s*days?", str(kpi.get("unit") or ""), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def build_report_warnings(audit):
+    """Things to check before a report goes out (warnings only, saving still works). Agreed with the marketing team."""
+    warnings = []
+
+    def warn(step, text):
+        warnings.append({"step": step, "text": text})
+
+    # 4. Scope fields left empty
+    scope = audit.scope_data or {}
+    missing = [label for label, ok in (("target markets", str(scope.get("target_markets") or "").strip()),
+                                       ("tools used", scope.get("tools_used") or str(scope.get("tools_other") or "").strip()),
+                                       ("date range", scope.get("date_from") and scope.get("date_to"))) if not ok]
+    if missing:
+        warn("Client profile", f"Scope & Method is missing the {', '.join(missing)}.")
+
+    findings = list(audit.findings.select_related("module").all())
+    for module in audit.modules.prefetch_related("evidence").all():
+        module_findings = [finding for finding in findings if finding.module_id == module.id]
+        info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered)
+        notes = (module.assessment_notes or "").strip()
+        empty = info["score"] is None and not module_findings and not notes and not module.evidence.exists()
+        if module.not_covered or empty:
+            # 7. Not covered with no reason (an empty area shows as "Not covered" in the report)
+            if not (module.not_covered_reason or "").strip():
+                warn("Assessment", f"{module.title}: shows as not covered, but has no reason. Add a score and notes, or tick \"Not covered\" and give a reason.")
+            continue
+        # 2. Findings but no score
+        if module_findings and info["score"] is None:
+            warn("Assessment", f"{module.title}: has {len(module_findings)} finding{'s' if len(module_findings) != 1 else ''} but no score. Tick its 5 checks.")
+        # 3. Scored below 70 with no findings
+        if info["score"] is not None and info["score"] < 70 and not module_findings:
+            warn("Findings", f"{module.title}: scored {info['score']}/100 but has no findings, so its gaps won't reach the roadmap.")
+
+    roadmap = audit.roadmap_data or {}
+    kpis = [kpi for kpi in roadmap.get("kpis", []) if isinstance(kpi, dict)]
+    for kpi in kpis:
+        # 1. Target on the wrong side of the baseline
+        baseline, target = first_number(kpi.get("baseline")), first_number(kpi.get("target"))
+        if baseline is None or target is None:
+            continue
+        lower_better = kpi.get("direction") == "lower"
+        if (lower_better and target > baseline) or (not lower_better and target < baseline):
+            better = "lower" if lower_better else "higher"
+            warn("Roadmap", f"Target \"{kpi.get('name', '')}\": the target ({kpi.get('target')}) is {'above' if lower_better else 'below'} "
+                            f"today's figure ({kpi.get('baseline')}), but {better} is better. Check the numbers or the direction.")
+    by_name = {str(kpi.get("name", "")).strip(): kpi for kpi in kpis}
+    for item in roadmap.get("items", []):
+        if not isinstance(item, dict) or not str(item.get("title", "")).strip():
+            continue
+        title = item["title"].strip()
+        # 5. Action with no owner or outcome
+        gaps = [label for label, value in (("owner", item.get("owner")), ("expected outcome", item.get("description"))) if not str(value or "").strip()]
+        if gaps:
+            warn("Roadmap", f"Action \"{title}\": no {' or '.join(gaps)}.")
+        # 6. Action timing later than its target's deadline
+        kpi = by_name.get(str(item.get("kpi") or "").strip())
+        end_day, due = PHASE_END_DAY.get(item.get("phase")), kpi_days(kpi) if kpi else None
+        if kpi and end_day and due and end_day > due:
+            warn("Roadmap", f"Action \"{title}\" is planned for {item.get('phase', '').lower()}, but its target \"{kpi.get('name')}\" is due in {due} days.")
+    return warnings
+
+
+def module_score_snapshot(module, findings):
+    """Score fields for the report: the shown score (checks or typed, capped if needed) and each check's result."""
+    module_findings = [finding for finding in findings if finding.module_id == module.id]
+    info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered)
+    labels = labels_for(module.key)
+    checks = module.checks or {}
+    return {
+        "assessment_score": info["score"],
+        "score_source": info["source"],
+        "score_base": info["base"],
+        "score_capped": info["capped"],
+        "checks": [{"label": label, "result": checks.get(str(index), "")} for index, label in enumerate(labels, start=1)]
+        if checks and not module.not_covered else [],
+    }
+
+
 def snapshot_audit(audit):
     """Freeze everything the report needs, so a saved version never changes later."""
     modules = list(audit.modules.prefetch_related("evidence").all())
@@ -602,7 +707,7 @@ def snapshot_audit(audit):
                 "title": module.title,
                 "category": module.category,
                 "status": module.status,
-                "assessment_score": module.assessment_score,
+                **module_score_snapshot(module, findings),
                 "assessment_notes": module.assessment_notes,
                 "benchmark_notes": module.benchmark_notes,
                 "not_covered": module.not_covered,
@@ -723,6 +828,10 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
             "score": score,
             "notes": notes,
             "benchmark": benchmark,
+            "checks": [{"label": item.get("label", ""), "result": item.get("result", ""), "result_label": CHECK_LABELS.get(item.get("result"), "Not checked"),
+                        "points": CHECK_POINTS.get(item.get("result"))} for item in module.get("checks") or []],
+            "score_capped": bool(module.get("score_capped")),
+            "score_base": module.get("score_base"),
             "findings": [
                 {
                     "priority": finding.priority if finding.priority in PRIORITY_ORDER else "medium",
@@ -1226,7 +1335,7 @@ def build_public_report_context(audit, request):
 
     Only the pictures are handled here: the web page links to them instead of embedding them.
     """
-    from .pdf_report import CONTACT_EMAIL, CONTACT_PHONES, CRAWL_STATS, SCORE_BANDS
+    from .pdf_report import CONTACT_EMAIL, CONTACT_PHONES, CRAWL_STATS, SCORE_BANDS, SCORING_METHOD
 
     latest = audit.versions.order_by("-major", "-minor").first()
     snapshot = latest.snapshot if latest else snapshot_audit(audit)
@@ -1287,6 +1396,9 @@ def build_public_report_context(audit, request):
             "score_pill": score_pill(area["score"]),
             "notes": area["notes"],
             "benchmark": area["benchmark"],
+            "checks": [{**check, "cls": {"pass": "good", "partly": "med", "fail": "high"}.get(check["result"], "low")} for check in area["checks"]],
+            "score_capped": area["score_capped"],
+            "score_base": area["score_base"],
             "findings": [
                 {
                     "title": finding["title"],
@@ -1382,6 +1494,8 @@ def build_public_report_context(audit, request):
         "roadmap_groups": roadmap_groups,
         "score_bands": [{"band": band, "label": label, "meaning": meaning, "cls": {"Good": "good", "Needs work": "med", "Weak": "high"}[label]}
                         for band, label, meaning in SCORE_BANDS],
+        "scoring_method": SCORING_METHOD,
+        "score_cap": SCORE_CAP,
         "contact_email": CONTACT_EMAIL,
         "contact_phones": [{"country": country, "shown": shown, "dial": dial} for country, shown, dial in CONTACT_PHONES],
         "download_name": f"{slugify(client) or 'client'}-{slugify(audit_type) or 'audit'}-report.html",
