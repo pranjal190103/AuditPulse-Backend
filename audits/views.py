@@ -221,6 +221,9 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
             if evidence.attachment
         ]
         with transaction.atomic():
+            # Findings protect their area (so an area with findings can't be removed on its own);
+            # when the whole audit goes, remove its findings first or the delete is refused.
+            instance.findings.all().delete()
             instance.delete()
             for storage, name in attachments:
                 transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))

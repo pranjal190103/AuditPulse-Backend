@@ -768,6 +768,15 @@ class AuditWorkflowTests(APITestCase):
         self.assertEqual(cleared["checks"], {})
         self.assertIsNone(cleared["score"]["score"])
 
+    def test_audit_with_findings_can_be_deleted(self):
+        audit = self.make_reportable_audit()  # has modules and findings
+        self.assertTrue(audit.findings.exists())
+        self.sign_in()
+        response = self.client.delete(f"/api/audits/{audit.id}/")
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Audit.objects.filter(pk=audit.id).exists())
+        self.assertFalse(Finding.objects.filter(audit_id=audit.id).exists())
+
     def test_report_warnings(self):
         audit = self.make_reportable_audit()
         AuditModule.objects.create(audit=audit, key="social", title="Social & community", category="EARNED CHANNELS", assessment_score=55)
