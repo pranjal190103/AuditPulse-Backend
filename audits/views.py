@@ -44,10 +44,11 @@ from reportlab.platypus import (
 from .catalog import ENGAGEMENT_PACKAGES
 from .request_logging import mask_email
 from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
-from .site_capture import CAPTURE_NOTE, CAPTURE_PREFIX, CaptureError, capture_site, is_captured_evidence
-from .pdf_report import DANGER as PDF_DANGER, build_pdf, image_reader, score_pill as pdf_score_pill
+from .site_capture import CAPTURE_NOTE, CAPTURE_PREFIX, CaptureError, capture_site, image_extension, is_captured_evidence
+from .site_images import SLOTS as SITE_IMAGE_SLOTS, fill_missing, fill_missing_in_background, is_uploaded, save_slot, site_images, slot_of, website_module
+from .pdf_report import DANGER as PDF_DANGER, PORTRAIT_RATIO, build_pdf, image_reader, score_pill as pdf_score_pill
 from reportlab.lib.colors import white as PDF_WHITE
-from .scoring import CHECK_LABELS, CHECK_POINTS, SCORE_CAP, effective_score, labels_for
+from .scoring import CHECK_LABELS, SCORE_CAP, as_list, effective_score
 from .serializers import (
     AuditModuleSerializer,
     AuditSerializer,
@@ -212,7 +213,9 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         )
         if not audit_accepts_edits(serializer.instance) and not approved_follow_up_update:
             raise ValidationError({"detail": "Audits cannot be edited while in review or after approval."})
-        serializer.save()
+        audit = serializer.save()
+        if "website_url" in self.request.data:
+            fill_missing_in_background(audit.pk)  # start the website screenshots early, so the report has them ready
 
     def perform_destroy(self, instance):
         attachments = [
@@ -328,7 +331,7 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"])
     def report(self, request, pk=None):
         audit = self.get_object()
-        return build_audit_report(audit)
+        return render_report_pdf(snapshot_audit(audit), version_label="", audit=audit)
 
     @action(detail=True, methods=["get", "post"])
     def versions(self, request, pk=None):
@@ -369,15 +372,40 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
         version = audit.versions.filter(pk=version_id).first()
         if version is None:
             return Response({"detail": "This audit version does not exist."}, status=status.HTTP_404_NOT_FOUND)
-        return render_report_pdf(version.snapshot, version_label=version.label, report_date=version.created_at)
+        return render_report_pdf(version.snapshot, version_label=version.label, report_date=version.created_at, audit=audit)
+
+    @action(detail=True, methods=["post"], url_path="website-images")
+    def website_images(self, request, pk=None):
+        """Upload a website screenshot into a slot (home-desktop, home-mobile, page-1); replaces the one there."""
+        audit = self.get_object()
+        if not audit_accepts_edits(audit):
+            return Response({"detail": "Audits cannot be edited while in review or after approval."}, status=status.HTTP_400_BAD_REQUEST)
+        slot = str(request.data.get("slot") or "")
+        upload = request.FILES.get("attachment")
+        if slot not in SITE_IMAGE_SLOTS:
+            return Response({"slot": "Choose homepage (desktop), homepage (mobile) or key page."}, status=status.HTTP_400_BAD_REQUEST)
+        if upload is None:
+            return Response({"attachment": "Choose an image to upload."}, status=status.HTTP_400_BAD_REQUEST)
+        if upload.size > 10 * 1024 * 1024:
+            return Response({"attachment": "Images must be 10 MB or smaller."}, status=status.HTTP_400_BAD_REQUEST)
+        body = upload.read()
+        ext = image_extension(body)
+        if not ext:
+            return Response({"attachment": "Upload a PNG or JPG image."}, status=status.HTTP_400_BAD_REQUEST)
+        if website_module(audit) is None:
+            return Response({"detail": "This audit has no modules to attach images to."}, status=status.HTTP_400_BAD_REQUEST)
+        evidence = save_slot(audit, slot, body, ext, request.user, uploaded=True)
+        logger.info("   site images: %s uploaded for %s", slot, audit.client)
+        return Response(EvidenceSerializer(evidence, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="capture-images")
     def capture_images(self, request, pk=None):
         """Screenshot the client's website and save the images as evidence (replaces the previous capture)."""
         audit = self.get_object()
-        module = audit.modules.filter(key="website").first() or audit.modules.order_by("id").first()
+        module = website_module(audit)
         if module is None:
             return Response({"detail": "This audit has no modules to attach images to."}, status=status.HTTP_400_BAD_REQUEST)
+        uploaded_slots = {slot_of(item) for item in site_images(audit) if is_uploaded(item)}
         try:
             result = capture_site(audit.website_url)
         except CaptureError as error:
@@ -394,12 +422,15 @@ class AuditViewSet(OwnedAuditQuerysetMixin, viewsets.ModelViewSet):
             )
 
         with transaction.atomic():
-            old = [item for item in audit.evidence.exclude(attachment="") if is_captured_evidence(item)]
+            # screenshots the team uploaded are kept; only automatic ones are replaced
+            old = [item for item in site_images(audit) if not is_uploaded(item)]
             for item in old:
                 storage, name = item.attachment.storage, item.attachment.name
                 item.delete()
                 transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
             for image in result["images"]:
+                if image["slot"] in uploaded_slots:
+                    continue
                 evidence = Evidence(
                     audit=audit,
                     module=module,
@@ -622,7 +653,7 @@ def build_report_warnings(audit):
     findings = list(audit.findings.select_related("module").all())
     for module in audit.modules.prefetch_related("evidence").all():
         module_findings = [finding for finding in findings if finding.module_id == module.id]
-        info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered)
+        info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered, module.score_manual)
         notes = (module.assessment_notes or "").strip()
         empty = info["score"] is None and not module_findings and not notes and not module.evidence.exists()
         if module.not_covered or empty:
@@ -632,7 +663,7 @@ def build_report_warnings(audit):
             continue
         # 2. Findings but no score
         if module_findings and info["score"] is None:
-            warn("Assessment", f"{module.title}: has {len(module_findings)} finding{'s' if len(module_findings) != 1 else ''} but no score. Tick its 5 checks.")
+            warn("Assessment", f"{module.title}: has {len(module_findings)} finding{'s' if len(module_findings) != 1 else ''} but no score. Tick its score checks or type a score.")
         # 3. Scored below 70 with no findings
         if info["score"] is not None and info["score"] < 70 and not module_findings:
             warn("Findings", f"{module.title}: scored {info['score']}/100 but has no findings, so its gaps won't reach the roadmap.")
@@ -669,16 +700,16 @@ def build_report_warnings(audit):
 def module_score_snapshot(module, findings):
     """Score fields for the report: the shown score (checks or typed, capped if needed) and each check's result."""
     module_findings = [finding for finding in findings if finding.module_id == module.id]
-    info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered)
-    labels = labels_for(module.key)
-    checks = module.checks or {}
+    info = effective_score(module.key, module.assessment_score, module.checks, module_findings, module.not_covered, module.score_manual)
+    checks = as_list(module.key, module.checks)
     return {
         "assessment_score": info["score"],
         "score_source": info["source"],
         "score_base": info["base"],
         "score_capped": info["capped"],
-        "checks": [{"label": label, "result": checks.get(str(index), "")} for index, label in enumerate(labels, start=1)]
-        if checks and not module.not_covered else [],
+        "urgency": module.urgency,
+        # shown only once something is ticked, so untouched default checks stay out of the report
+        "checks": checks if not module.not_covered and any(item.get("result") for item in checks) else [],
     }
 
 
@@ -689,6 +720,8 @@ def snapshot_audit(audit):
     return {
         "client": audit.client,
         "audit_type": audit.audit_type,
+        "report_title": audit.report_title,
+        "report_description": audit.report_description,
         "goal": audit.goal,
         "contact_email": audit.contact_email,
         "website_url": audit.website_url,
@@ -718,6 +751,7 @@ def snapshot_audit(audit):
                 "evidence": [
                     {
                         "id": item.id,
+                        "finding_id": item.finding_id,
                         "is_image": is_image_attachment(item.attachment),
                         "label": item.label,
                         "source_url": item.source_url,
@@ -731,6 +765,7 @@ def snapshot_audit(audit):
         ],
         "findings": [
             {
+                "id": finding.id,
                 "module_key": finding.module.key,
                 "module_title": finding.module.title,
                 "title": finding.title,
@@ -756,13 +791,16 @@ class ReportFinding(SimpleNamespace):
         return PRIORITY_LABELS.get(self.priority, str(self.priority).title())
 
 
-def build_pdf_context(snapshot, version_label="", report_date=None, load_images=True):
+def build_pdf_context(snapshot, version_label="", report_date=None, load_images=True, captures=None):
     """Everything the PDF shows, worked out from a snapshot (the live audit or a saved version).
 
     The HTML report uses the same data (load_images=False: it shows pictures by link, so no image files are read).
+    captures: the audit's current website screenshots (site_images). They are always the latest ones,
+    also for older versions, and replace the screenshots stored in the snapshot.
     """
     client = snapshot.get("client") or "Client"
-    audit_type = nice_title(snapshot.get("audit_type") or "Digital audit")
+    # the report's main heading: the auditor's report title, or the audit type when it was left empty
+    audit_type = (snapshot.get("report_title") or "").strip() or nice_title(snapshot.get("audit_type") or "Digital audit")
     team = snapshot.get("team_assignments") or {}
     findings = sorted(
         (ReportFinding(**finding) for finding in snapshot.get("findings", [])),
@@ -788,6 +826,21 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
             readers[evidence_id] = image_reader(data) if data else None
         return readers[evidence_id]
 
+    # Current website screenshots (uploaded or cached automatic ones), grouped by area
+    live_captures = {}
+    for item in captures or []:
+        reader = None
+        if load_images:
+            try:
+                with item.attachment.open("rb") as handle:
+                    reader = image_reader(handle.read())
+            except (FileNotFoundError, OSError, ValueError):
+                reader = None
+            if reader is None:
+                continue
+        live_captures.setdefault(item.module.key, []).append(
+            {"reader": reader, "label": item.label, "notes": "", "home_desktop": slot_of(item) == "home-desktop"})
+
     areas, scorecard, not_covered = [], [], []
     cover_image = None
     screenshot_total = 0
@@ -807,11 +860,22 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
             continue
         covered_modules.append(module)
         images = []
-        # Website captures first, in the order they were taken, then the team's own pictures
+        finding_images = {}  # finding id -> pictures shown right under that finding
+        for item in sorted((item for item in module.get("evidence", []) if item.get("is_image") and item.get("finding_id")), key=lambda item: item["id"]):
+            reader = reader_for(item["id"]) if load_images else None
+            if reader is not None or not load_images:
+                finding_images.setdefault(item["finding_id"], []).append({"id": item["id"], "reader": reader, "label": item.get("label", ""), "notes": item.get("notes", "")})
+        # Website screenshots first, then the team's own pictures
         pictures = sorted(
-            (item for item in module.get("evidence", []) if item.get("is_image") and item.get("id")),
+            (item for item in module.get("evidence", []) if item.get("is_image") and item.get("id") and not item.get("finding_id")
+             and not (captures is not None and str(item.get("attachment_name", "")).startswith(CAPTURE_PREFIX))),
             key=lambda item: (not str(item.get("attachment_name", "")).startswith(CAPTURE_PREFIX), item["id"]),
         )
+        if load_images:
+            for capture in live_captures.get(key, []):
+                images.append(capture)
+                if cover_image is None and capture["home_desktop"]:
+                    cover_image = capture["reader"]
         for item in pictures:
             reader = reader_for(item["id"])
             if reader is None:
@@ -820,20 +884,24 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
             if cover_image is None and str(item.get("attachment_name", "")).startswith(f"{CAPTURE_PREFIX}home-desktop"):
                 cover_image = reader
         top = module_findings[0].priority if module_findings else None
+        # "Most urgent" chosen by the auditor wins; "none" shows a dash
+        urgency = module.get("urgency") or ""
+        shown_top = None if urgency == "none" else (urgency if urgency in PRIORITY_ORDER else top)
         score = module.get("assessment_score")
         scorecard.append({"title": module.get("title", ""), "score": score, "finding_count": len(module_findings),
-                          "top_priority": top if top in PRIORITY_ORDER else None, "not_covered": False, "reason": ""})
+                          "top_priority": shown_top if shown_top in PRIORITY_ORDER else None, "not_covered": False, "reason": ""})
         benchmark = (module.get("benchmark_notes") or "").strip()
-        screenshot_total += len(images)
+        screenshot_total += len(images) + sum(len(pictures) for pictures in finding_images.values())
         areas.append({
             "key": key,
             "title": module.get("title", ""),
             "score": score,
             "notes": notes,
             "benchmark": benchmark,
-            "checks": [{"label": item.get("label", ""), "result": item.get("result", ""), "result_label": CHECK_LABELS.get(item.get("result"), "Not checked"),
-                        "points": CHECK_POINTS.get(item.get("result"))} for item in module.get("checks") or []],
+            "checks": [{"label": item.get("label", ""), "result": item.get("result", ""), "result_label": CHECK_LABELS.get(item.get("result"), "Not checked")}
+                       for item in module.get("checks") or []],
             "score_capped": bool(module.get("score_capped")),
+            "score_source": module.get("score_source"),
             "score_base": module.get("score_base"),
             "findings": [
                 {
@@ -844,6 +912,7 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
                     "impact": (finding.impact or "").strip(),
                     "why": (finding.why_it_matters or "").strip(),
                     "action": (finding.recommendation or "").strip(),
+                    "images": finding_images.get(getattr(finding, "id", None), []),
                 }
                 for finding in module_findings
             ],
@@ -946,8 +1015,9 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
     return {
         "client": client,
         "audit_type": audit_type,
+        "description": str(snapshot.get("report_description") or "").strip(),
         "industry": str(snapshot.get("industry") or "").strip(),
-        "cover_sub": " • ".join(covered_titles[:4]) + (" • more" if len(covered_titles) > 4 else ""),
+        "cover_sub": " • ".join(covered_titles[:4]) + (f" • +{len(covered_titles) - 4} more" if len(covered_titles) > 4 else ""),
         "scope": scope,
         "research": research,
         "website": website,
@@ -975,13 +1045,17 @@ def build_pdf_context(snapshot, version_label="", report_date=None, load_images=
     }
 
 
-def render_report_pdf(snapshot, version_label="", report_date=None):
+def render_report_pdf(snapshot, version_label="", report_date=None, audit=None):
     """The PDF report, laid out like the HTML client report (A4 landscape, no browser needed).
 
     Only the audit's own modules are included and findings are ordered Critical -> High -> Medium -> Low.
     """
     started = time.perf_counter()
-    context = build_pdf_context(snapshot, version_label, report_date)
+    captures = None
+    if audit is not None:
+        fill_missing(audit)  # first time only: take and save (cache) the website screenshots for this audit
+        captures = site_images(audit)
+    context = build_pdf_context(snapshot, version_label, report_date, captures=captures)
     logger.info("   report: building PDF for %s%s", context["client"], f" ({version_label})" if version_label else "")
     pdf = build_pdf(context)
     filename = f"{slugify(context['client']) or 'client'}-audit-report{('-' + version_label.lower().replace('.', '-')) if version_label else ''}.pdf"
@@ -991,7 +1065,7 @@ def render_report_pdf(snapshot, version_label="", report_date=None):
 
 def build_audit_report(audit):
     """Report for the audit as it is right now (the working copy)."""
-    return render_report_pdf(snapshot_audit(audit), version_label="")
+    return render_report_pdf(snapshot_audit(audit), version_label="", audit=audit)
 
 
 def build_legacy_audit_report(audit):
@@ -1291,11 +1365,9 @@ def nice_title(text):
 def score_pill(score):
     if score is None:
         return None
-    if score >= 70:
+    if score >= 70:  # two bands since v3.5: Good, or Needs work
         return {"cls": "good", "text": "Good"}
-    if score >= 40:
-        return {"cls": "med", "text": "Needs work"}
-    return {"cls": "high", "text": "Weak"}
+    return {"cls": "med", "text": "Needs work"}
 
 
 def unique_texts(values, limit):
@@ -1354,6 +1426,23 @@ def build_public_report_context(audit, request):
         elif is_image_attachment(item.attachment):
             live_images.setdefault(item.module.key, []).append(item)
     live_ids = {item.id for items in live_images.values() for item in items}
+    live_by_id = {item.id: item for items in live_images.values() for item in items}
+    for key in live_images:  # finding images are shown under their finding, not with the area's pictures
+        live_images[key] = [item for item in live_images[key] if item.finding_id is None]
+
+    def is_portrait(evidence_id):
+        """Tall images (phone screenshots, product cards) sit beside their finding instead of under it."""
+        item = live_by_id.get(evidence_id)
+        if item is None:
+            return False
+        try:
+            from PIL import Image as PILImage
+
+            with item.attachment.open("rb") as handle, PILImage.open(handle) as picture:
+                width, height = picture.size
+        except (OSError, ValueError):
+            return False
+        return height >= width * PORTRAIT_RATIO
 
     def evidence_url(evidence_id):
         return request.build_absolute_uri(
@@ -1366,21 +1455,26 @@ def build_public_report_context(audit, request):
         if any("id" in item for item in stored):
             module_images[module.get("key")] = [
                 {"url": evidence_url(item["id"]), "caption": item.get("label", "")}
-                for item in stored if item.get("is_image") and item.get("id") in live_ids
+                for item in stored if item.get("is_image") and item.get("id") in live_ids and not item.get("finding_id")
             ]
         else:  # versions saved before images were tracked
             module_images[module.get("key")] = [{"url": evidence_url(item.id), "caption": item.label} for item in live_images.get(module.get("key"), [])]
 
     website, domain = report["website"], report["domain"]
-    if captured:
-        auto_images = [{"url": evidence_url(item.id), "caption": item.label, "captured": True} for item in sorted(captured, key=lambda item: item.id)]
-    elif website:
-        auto_images = [
-            {"url": mshots_url(website, 1280, 960), "caption": f"{domain} · desktop", "auto": True},
-            {"url": mshots_url(website, 390, 844, 390, 844), "caption": f"{domain} · mobile", "auto": True},
-        ]
-    else:
-        auto_images = []
+    # Saved screenshots (uploaded or cached) first. An empty desktop/mobile slot shows a live screenshot this time,
+    # and is fetched and saved in the background so the next view (and the PDF) use the saved image.
+    captured = site_images(audit)
+    taken = {slot_of(item) for item in captured}
+    auto_images = [{"url": evidence_url(item.id), "caption": item.label, "captured": True} for item in captured]
+    if website:
+        live = []
+        if "home-desktop" not in taken:
+            live.append({"url": mshots_url(website, 1280, 960), "caption": f"{domain} · desktop", "auto": True})
+        if "home-mobile" not in taken:
+            live.append({"url": mshots_url(website, 390, 844, 390, 844), "caption": f"{domain} · mobile", "auto": True})
+        if live:
+            fill_missing_in_background(audit.pk)
+            auto_images = (live[:1] if "home-desktop" not in taken else []) + auto_images + [image for image in live if "mobile" in image["caption"]]
 
     # ---- Areas: the same covered areas, order and numbers as the PDF ----
     labels = {"problem": "Problem", "evidence": "Evidence", "impact": "Business impact", "why": "Why it matters", "action": "Recommended action"}
@@ -1402,14 +1496,18 @@ def build_public_report_context(audit, request):
             "checks": [{**check, "cls": {"pass": "good", "partly": "med", "fail": "high"}.get(check["result"], "low")} for check in area["checks"]],
             "score_capped": area["score_capped"],
             "score_base": area["score_base"],
+            "score_source": area["score_source"],
             "findings": [
                 {
+                    "number": index,
                     "title": finding["title"],
+                    "images": [{"url": evidence_url(image["id"]), "caption": image["label"]} for image in finding["images"] if image["id"] in live_ids],
+                    "portrait": bool(finding["images"]) and finding["images"][0]["id"] in live_ids and is_portrait(finding["images"][0]["id"]),
                     "pill": PRIORITY_PILL.get(finding["priority"], "med"),
                     "label": f"{PRIORITY_LABELS.get(finding['priority'], 'Medium')} Priority",
                     "parts": [{"label": labels[key], "text": finding[key]} for key in ("problem", "evidence", "impact", "why", "action") if finding[key]],
                 }
-                for finding in area["findings"]
+                for index, finding in enumerate(area["findings"], start=1)
             ],
             "images": images,
             "competitors": report["competitors"] if area["key"] == "competitors" else [],
@@ -1441,7 +1539,7 @@ def build_public_report_context(audit, request):
         elif label == "Critical & high" and value != "0":
             pill = {"cls": "high", "text": "Act first"}
         if label == "Evidence items":
-            shown = sum(len(section["images"]) for section in sections) + len(overview_images)
+            shown = sum(len(section["images"]) + sum(len(finding["images"]) for finding in section["findings"]) for section in sections) + len(overview_images)
             note = f"{shown} picture{'s' if shown != 1 else ''} shown in this report"
         stats.append({"label": label, "value": value, "pill": pill, "note": note})
 
@@ -1495,7 +1593,7 @@ def build_public_report_context(audit, request):
         "search": search,
         "standalone_competitors": report["competitors"] if not any(section["key"] == "competitors" for section in sections) else [],
         "roadmap_groups": roadmap_groups,
-        "score_bands": [{"band": band, "label": label, "meaning": meaning, "cls": {"Good": "good", "Needs work": "med", "Weak": "high"}[label]}
+        "score_bands": [{"band": band, "label": label, "meaning": meaning, "cls": {"Good": "good", "Needs work": "med"}[label]}
                         for band, label, meaning in SCORE_BANDS],
         "scoring_method": SCORING_METHOD,
         "score_cap": SCORE_CAP,
@@ -1552,8 +1650,8 @@ def report_pdf_by_code(request, code):
         return report_not_available()
     latest = audit.versions.order_by("-major", "-minor").first()
     if latest:
-        return render_report_pdf(latest.snapshot, version_label=latest.label, report_date=latest.created_at)
-    return render_report_pdf(snapshot_audit(audit), version_label="")
+        return render_report_pdf(latest.snapshot, version_label=latest.label, report_date=latest.created_at, audit=audit)
+    return render_report_pdf(snapshot_audit(audit), version_label="", audit=audit)
 
 
 @require_GET

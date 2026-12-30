@@ -9,6 +9,7 @@ from rest_framework.test import APITestCase
 from .models import Audit, AuditModule, AuditVersion, Evidence, Finding
 
 
+@override_settings(SITE_CAPTURE_AUTO=False)  # no automatic screenshots from the internet during tests
 class AuditWorkflowTests(APITestCase):
     def setUp(self):
         self.owner = get_user_model().objects.create_user(
@@ -737,36 +738,121 @@ class AuditWorkflowTests(APITestCase):
         cover = html.split('class="cover-sub">', 1)[1].split("</div>", 1)[0]
         self.assertNotIn("Paid media", cover)
 
-    def test_area_score_comes_from_five_checks_with_cap(self):
+    def test_area_score_suggested_from_editable_checks_with_cap(self):
         from .views import build_pdf_context, snapshot_audit
 
         audit = self.make_reportable_audit()  # seo area: typed score 58, open Critical and High findings
         module = audit.modules.get(key="seo")
         module.status = AuditModule.Status.IN_PROGRESS  # "complete" needs evidence, which this test doesn't add
-        module.save(update_fields=["status"])
+        module.assessment_score = None
+        module.save(update_fields=["status", "assessment_score"])
         self.sign_in()
         url = f"/api/modules/{module.id}/"
-        typed = self.client.get(url).data
-        self.assertEqual(typed["score"]["source"], "typed")
-        self.assertEqual(typed["score"]["score"], 58)
-        self.assertEqual(len(typed["check_labels"]), 5)
-        self.assertEqual(self.client.patch(url, {"checks": {"6": "pass"}}, format="json").status_code, 400)
-        self.assertEqual(self.client.patch(url, {"checks": {"1": "great"}}, format="json").status_code, 400)
-        partial = self.client.patch(url, {"checks": {"1": "pass", "2": "pass"}}, format="json").data
-        self.assertEqual(partial["score"]["score"], 58)  # typed score kept until all 5 are ticked
-        full = self.client.patch(url, {"checks": {"1": "pass", "2": "pass", "3": "fail", "4": "pass", "5": "partly"}}, format="json").data
-        self.assertEqual(full["assessment_score"], 70)
-        self.assertEqual(full["score"], {"score": 69, "base": 70, "source": "checks", "capped": True, "cap_finding": True})
+        start = self.client.get(url).data
+        self.assertEqual(len(start["checks"]), 5)  # the 5 default checks, not ticked yet
+        self.assertEqual(start["checks"][0], {"label": "Key pages are indexed", "result": ""})
+        self.assertIsNone(start["score"]["score"])
+        self.assertEqual(self.client.patch(url, {"checks": [{"label": "A", "result": "great"}]}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"checks": [{"label": " ", "result": "pass"}]}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"checks": [{"label": "A", "result": "pass"}] * 16}, format="json").status_code, 400)
+        # 6 checks: one edited, one added
+        checks = [dict(item, result=result) for item, result in zip(start["checks"], ["pass", "pass", "fail", "pass", "partly"])]
+        checks[0]["label"] = "Key pages indexed in Google"
+        checks.append({"label": "Hreflang set up", "result": "pass"})
+        full = self.client.patch(url, {"checks": checks}, format="json").data
+        self.assertEqual(len(full["checks"]), 6)
+        self.assertEqual(full["score"]["suggested"], 75)  # (4 x 100 + 50 + 0) / 6
+        self.assertEqual((full["score"]["score"], full["score"]["capped"], full["score"]["source"]), (69, True, "checks"))
+        # the auditor types a score: it is used, and still capped
+        typed = self.client.patch(url, {"assessment_score": 90}, format="json").data
+        self.assertTrue(typed["score_manual"])
+        self.assertEqual((typed["score"]["score"], typed["score"]["base"], typed["score"]["source"]), (69, 90, "typed"))
         audit.findings.filter(priority__in=["critical", "high"]).update(status="done")
-        self.assertEqual(self.client.get(url).data["score"]["score"], 70)  # no open High/Critical: no cap
+        self.assertEqual(self.client.get(url).data["score"]["score"], 90)  # no open High/Critical: no cap
+        # clearing the typed score goes back to the suggested score
+        back = self.client.patch(url, {"assessment_score": None}, format="json").data
+        self.assertFalse(back["score_manual"])
+        self.assertEqual(back["score"]["score"], 75)
+        # a deleted check changes the suggestion
+        fewer = self.client.patch(url, {"checks": checks[:2]}, format="json").data
+        self.assertEqual(fewer["score"]["score"], 100)
         audit.findings.filter(priority="critical").update(status="open")
         area = build_pdf_context(snapshot_audit(audit))["areas"][0]
-        self.assertEqual(area["score"], 69)
-        self.assertTrue(area["score_capped"])
-        self.assertEqual([check["points"] for check in area["checks"]], [20, 20, 0, 20, 10])
+        self.assertEqual((area["score"], area["score_capped"]), (69, True))
+        self.assertEqual([check["label"] for check in area["checks"]], ["Key pages indexed in Google", start["checks"][1]["label"]])
         cleared = self.client.patch(url, {"not_covered": True, "not_covered_reason": "Out of scope"}, format="json").data
-        self.assertEqual(cleared["checks"], {})
+        self.assertEqual(cleared["checks"], [])
         self.assertIsNone(cleared["score"]["score"])
+
+    def test_old_checks_and_typed_scores_are_converted(self):
+        import importlib
+
+        from django.apps import apps as django_apps
+
+        migration = importlib.import_module("audits.migrations.0013_report_title_checks_urgency")
+        audit = self.make_reportable_audit()
+        module = audit.modules.get(key="seo")
+        module.checks = {"1": "pass", "2": "fail"}
+        module.save(update_fields=["checks"])
+        migration.checks_to_list(django_apps, None)
+        module.refresh_from_db()
+        self.assertEqual(module.checks[1], {"label": "robots.txt and sitemap are correct", "result": "fail"})
+        self.assertEqual(module.checks[4]["result"], "")
+        self.assertTrue(module.score_manual)  # typed 58 is kept
+
+    def test_report_title_most_urgent_bands_and_finding_images(self):
+        import base64
+        from uuid import uuid4
+
+        from .pdf_report import SCORE_BANDS
+        from .views import build_pdf_context, render_report_pdf, snapshot_audit
+
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+        self.assertEqual([label for _, label, _ in SCORE_BANDS], ["Good", "Needs work"])
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            self.sign_in()
+            saved = self.client.patch(f"/api/audits/{audit.id}/", {"report_title": "Q1 Search Review", "report_description": "Where search leads are lost."}, format="json")
+            self.assertEqual(saved.status_code, 200, saved.data)
+            module = audit.modules.get(key="seo")
+            module.status = AuditModule.Status.IN_PROGRESS  # "complete" needs evidence
+            module.save(update_fields=["status"])
+            self.assertEqual(self.client.patch(f"/api/modules/{module.id}/", {"urgency": "urgent"}, format="json").status_code, 400)
+            self.assertEqual(self.client.patch(f"/api/modules/{module.id}/", {"urgency": "medium"}, format="json").data["urgency"], "medium")
+            finding = audit.findings.get(title="High item")
+            other = Audit.objects.create(client="Other", owner=self.owner)
+            other_module = AuditModule.objects.create(audit=other, key="seo", title="SEO", category="OWNED CHANNELS")
+            bad = self.client.post("/api/evidence/", {"audit": other.id, "module": other_module.id, "finding": finding.id, "label": "x",
+                                                     "attachment": SimpleUploadedFile("a.png", png, content_type="image/png")}, format="multipart")
+            self.assertEqual(bad.status_code, 400)
+            not_image = self.client.post("/api/evidence/", {"audit": audit.id, "module": module.id, "finding": finding.id, "label": "x",
+                                                           "attachment": SimpleUploadedFile("a.txt", b"t", content_type="text/plain")}, format="multipart")
+            self.assertEqual(not_image.status_code, 400)
+            ok = self.client.post("/api/evidence/", {"audit": audit.id, "module": module.id, "finding": finding.id, "label": "Index report",
+                                                    "attachment": SimpleUploadedFile("index.png", png, content_type="image/png")}, format="multipart")
+            self.assertEqual(ok.status_code, 201, ok.data)
+            audit.refresh_from_db()
+            context = build_pdf_context(snapshot_audit(audit))
+            self.assertEqual((context["audit_type"], context["description"]), ("Q1 Search Review", "Where search leads are lost."))
+            self.assertEqual(context["scorecard"][0]["top_priority"], "medium")  # the auditor's choice, not the Critical finding
+            area = context["areas"][0]
+            self.assertEqual(area["images"], [])  # not with the area's screenshots
+            high = next(item for item in area["findings"] if item["title"] == "High item")
+            self.assertEqual(len(high["images"]), 1)
+            self.assertIsNotNone(high["images"][0]["reader"])
+            module.urgency = "none"
+            module.save(update_fields=["urgency"])
+            self.assertIsNone(build_pdf_context(snapshot_audit(audit))["scorecard"][0]["top_priority"])
+            self.assertTrue(b"".join(render_report_pdf(snapshot_audit(audit)).streaming_content).startswith(b"%PDF-"))
+            audit.share_token = uuid4()
+            audit.save()
+            html = self.client.get(f"/api/shared-audits/{audit.share_token}/report/").content.decode()
+            self.assertIn("Q1 Search Review", html)
+            self.assertIn("Where search leads are lost.", html)
+            self.assertIn("2. High item", html)
+            self.assertIn(f"/evidence/{ok.data['id']}/", html)
+            finding.delete()  # deleting a finding removes its images too
+            self.assertFalse(Evidence.objects.filter(pk=ok.data["id"]).exists())
 
     def test_audit_with_findings_can_be_deleted(self):
         audit = self.make_reportable_audit()  # has modules and findings
@@ -1001,6 +1087,55 @@ class AuditWorkflowTests(APITestCase):
             self.assertEqual(served.status_code, 200)
             self.assertTrue(b"".join(served.streaming_content).startswith(b"\xff\xd8\xff"))
             served.close()
+
+    def test_website_screenshots_upload_and_automatic_cache(self):
+        import io
+        from unittest.mock import patch
+        from PIL import Image as PILImage
+        from .views import build_pdf_context, snapshot_audit
+        from .site_images import site_images, slot_of
+
+        def picture(fmt, size):
+            buffer = io.BytesIO()
+            PILImage.new("RGB", size, (20, 120, 90)).save(buffer, format=fmt)
+            return buffer.getvalue()
+
+        png, jpg = picture("PNG", (1280, 800)), picture("JPEG", (390, 844))
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            audit = self.make_reportable_audit()
+            audit.website_url = "https://www.example.com"
+            audit.save()
+            AuditModule.objects.create(audit=audit, key="website", title="Website experience", category="OWNED CHANNELS")
+            self.sign_in()
+            url = f"/api/audits/{audit.id}/website-images/"
+            self.assertEqual(self.client.post(url, {"slot": "banner", "attachment": SimpleUploadedFile("a.png", png)}, format="multipart").status_code, 400)
+            self.assertEqual(self.client.post(url, {"slot": "home-desktop", "attachment": SimpleUploadedFile("a.png", b"not an image")}, format="multipart").status_code, 400)
+            first = self.client.post(url, {"slot": "home-desktop", "attachment": SimpleUploadedFile("home.png", png)}, format="multipart")
+            self.assertEqual(first.status_code, 201, first.data)
+            again = self.client.post(url, {"slot": "home-desktop", "attachment": SimpleUploadedFile("home2.png", png)}, format="multipart")
+            self.assertEqual(again.status_code, 201)
+            self.assertEqual([slot_of(item) for item in site_images(audit)], ["home-desktop"])  # replaced, not added
+
+            # The PDF fills the empty mobile slot once and saves it; the uploaded desktop image is kept
+            with override_settings(SITE_CAPTURE_AUTO=True), patch("audits.site_images.capture_screenshot", return_value=jpg) as shot:
+                self.assertEqual(self.client.get(f"/api/audits/{audit.id}/report/").status_code, 200)
+                self.assertEqual(shot.call_count, 1)
+                self.assertEqual(self.client.get(f"/api/audits/{audit.id}/report/").status_code, 200)
+                self.assertEqual(shot.call_count, 1)  # cached: not fetched again
+            items = site_images(audit)
+            self.assertEqual([slot_of(item) for item in items], ["home-desktop", "home-mobile"])
+            self.assertEqual(items[0].notes, "Uploaded by the audit team.")
+            context = build_pdf_context(snapshot_audit(audit), captures=items)
+            website = next(area for area in context["areas"] if area["key"] == "website")
+            self.assertEqual(len(website["images"]), 2)
+            self.assertIsNotNone(context["cover_image"])
+
+            # "Capture again" replaces only the automatic images
+            with patch("audits.views.capture_site", return_value=self.fake_capture("v3")):
+                self.assertEqual(self.client.post(f"/api/audits/{audit.id}/capture-images/", {}, format="json").status_code, 201)
+            items = site_images(audit)
+            self.assertEqual([slot_of(item) for item in items], ["home-desktop", "home-mobile"])
+            self.assertEqual(items[0].id, again.data["id"])
 
     def test_capture_images_without_website_module_goes_to_overview(self):
         from unittest.mock import patch

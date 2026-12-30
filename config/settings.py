@@ -129,6 +129,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # Where the AuditPulse logo in the PDF report links to.
 AUDITPULSE_APP_URL = os.environ.get("AUDITPULSE_APP_URL", "https://auditpulse.vestaging.in/")
 
+# Website screenshots for reports: take and save them automatically when a slot is empty (see audits/site_images.py)
+SITE_CAPTURE_AUTO = os.environ.get("SITE_CAPTURE_AUTO", "1") != "0"
+
+
 CORS_ALLOWED_ORIGINS = [
     origin.strip() for origin in os.environ.get(
         "CORS_ALLOWED_ORIGINS",
