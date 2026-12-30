@@ -17,6 +17,7 @@
       <div class="flex" style="flex-flow: column; flex: 1;">
         <div class="flex" style="flex-flow: column; justify-content: center; flex: 1;">
           <div class="cover-title">{{ audit_type }}</div>
+          {% if description %}<div class="cover-desc">{{ description }}</div>{% endif %}
           {% if cover_sub %}<div class="cover-sub">{{ cover_sub }}</div>{% endif %}
         </div>
         <div class="flex">
@@ -169,23 +170,31 @@
 
         {% if section.checks %}
         <div class="card table-card table-scroll checks-card"><table>
-          <thead><tr><th>Score check</th><th>Result</th><th>Points</th></tr></thead>
+          <thead><tr><th>Score check</th><th>Result</th></tr></thead>
           <tbody>
-            {% for check in section.checks %}<tr><td class="wrap">{{ forloop.counter }}. {{ check.label }}</td><td><span class="pill {{ check.cls }}">{{ check.result_label }}</span></td><td>{% if check.points is not None %}{{ check.points }}{% else %}—{% endif %}</td></tr>{% endfor %}
-            <tr class="checks-total"><td colspan="2"><strong>Total</strong>{% if section.score_capped %} <span class="cap-note">capped at {{ score_cap }}: open High or Critical finding (checks add up to {{ section.score_base }})</span>{% endif %}</td><td><strong>{% if section.score is not None %}{{ section.score }}/100{% else %}—{% endif %}</strong></td></tr>
+            {% for check in section.checks %}<tr><td class="wrap">{{ forloop.counter }}. {{ check.label }}</td><td><span class="pill {{ check.cls }}">{{ check.result_label }}</span></td></tr>{% endfor %}
+            <tr class="checks-total"><td><strong>Score</strong>{% if section.score_capped %} <span class="cap-note">capped at {{ score_cap }}: open High or Critical finding</span>{% endif %}</td><td><strong>{% if section.score is not None %}{{ section.score }}/100{% else %}—{% endif %}</strong></td></tr>
           </tbody>
         </table></div>
+        {% endif %}
+
+        {% if section.images %}
+        <h3 class="subhead" style="margin-top:48px">Evidence</h3>
+        {% include "audits/public_report_images.html" with images=section.images %}
         {% endif %}
 
         {% if section.findings %}
         <h3 class="subhead" style="margin-top:48px">{{ section.findings|length }} Finding{{ section.findings|length|pluralize }}</h3>
         <div class="finding-list">
           {% for finding in section.findings %}
+          <div class="finding-group{% if finding.images %} has-images{% endif %}{% if finding.portrait %} portrait{% endif %}">
           <div class="card finding-card">
-            <div class="finding-head"><h3>{{ finding.title }}</h3><span class="pill {{ finding.pill }}">{{ finding.label }}</span></div>
+            <div class="finding-head"><h3>{{ finding.number }}. {{ finding.title }}</h3><span class="pill {{ finding.pill }}">{{ finding.label }}</span></div>
             <div class="finding-parts">
               {% for part in finding.parts %}<div class="finding-part{% if forloop.first %} wide{% endif %}"><div class="part-label">{{ part.label }}</div><p>{{ part.text }}</p></div>{% endfor %}
             </div>
+          </div>
+          {% if finding.images %}<div class="finding-shots">{% for image in finding.images %}<figure class="finding-shot"><a href="{{ image.url }}" class="hover-to-zoom" data-zoom data-caption="{{ image.caption }}"><span class="hover-text">Click to zoom</span><img src="{{ image.url }}" alt="{{ image.caption }}" loading="lazy"></a>{% if image.caption %}<figcaption>{{ image.caption }}</figcaption>{% endif %}</figure>{% endfor %}</div>{% endif %}
           </div>
           {% endfor %}
         </div>
@@ -197,8 +206,6 @@
         <h3 class="subhead" style="margin-top:48px">Competitors Reviewed</h3>
         {% include "audits/public_report_competitors.html" with competitors=section.competitors %}
         {% endif %}
-
-        {% include "audits/public_report_images.html" with images=section.images %}
       </div>
     </section>
     {% endfor %}

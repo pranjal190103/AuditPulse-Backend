@@ -157,6 +157,14 @@ letter-spacing: -1.6px;
 font-weight: 600
 }
 
+.cover-desc {
+font-size: 20px;
+line-height: 28px;
+color: #7fe3c8;
+margin-top: 16px;
+max-width: 640px
+}
+
 .cover-sub {
 font-size: 24px;
 line-height: 30px;
@@ -1158,3 +1166,32 @@ td a { color: var(--info-hover); }
 .checks-card td.wrap { min-width: 0; }
 .checks-total td { background: #f6f7f7; }
 .cap-note { color: var(--dangerText); font-size: 14px; font-weight: 400; margin-left: 8px; white-space: normal; }
+
+/* v3.5: a finding's own images, right under it; stat and opportunity cards stay equal height */
+.stat, .opp-card { height: 100%; box-sizing: border-box; }
+.stat { display: flex; flex-direction: column; justify-content: flex-start; align-items: flex-start; }
+
+/* Mac-style window dots on the cover */
+.browser-frame .toolbar .dot:nth-child(1) { background: #ff5f57; }
+.browser-frame .toolbar .dot:nth-child(2) { background: #febc2e; }
+.browser-frame .toolbar .dot:nth-child(3) { background: #28c840; }
+
+/* A finding and its own images stay together; more room between findings than inside one */
+.finding-list { gap: 32px; }
+.finding-group { display: flex; flex-direction: column; gap: 12px; }
+.finding-shots { display: flex; flex-direction: column; gap: 12px; }
+.finding-shot { margin: 0; padding: 12px; background: #fff; border-radius: 20px; box-shadow: 0 4px 24px rgba(0, 0, 0, .10); text-align: center; }
+.finding-shot a { position: relative; display: inline-block; max-width: 100%; }
+.finding-shot img { display: block; max-width: 100%; max-height: 640px; width: auto; height: auto; margin: 0 auto; border-radius: 12px; }
+.finding-shot figcaption { margin-top: 10px; color: var(--muted, #5b6470); font-size: 15px; line-height: 21px; }
+/* Tall (portrait) images sit beside the finding; the finding card stretches to the image's height */
+.finding-group.portrait { display: grid; grid-template-columns: minmax(0, 1fr) 340px; align-items: stretch; gap: 16px; }
+.finding-group.portrait .finding-card { height: 100%; box-sizing: border-box; }
+.finding-group.portrait .finding-shot img { width: 100%; max-height: none; }
+/* Single area screenshot: centred, no empty strip on the right */
+.carousel > a.hover-to-zoom { display: table; margin: 0 auto; }
+.carousel > a.hover-to-zoom img { display: block; max-width: 100%; }
+@media (max-width: 900px) {
+  .finding-group.portrait { grid-template-columns: 1fr; }
+  .finding-group.portrait .finding-shot img { width: auto; max-height: 640px; }
+}
