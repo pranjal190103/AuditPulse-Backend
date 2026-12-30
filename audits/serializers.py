@@ -10,7 +10,7 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .scoring import checks_total, clean_checks, effective_score, labels_for
+from .scoring import URGENCY_CHOICES, as_list, clean_checks, default_checks, effective_score, labels_for, suggested_score
 from .catalog import ENGAGEMENT_PACKAGES, MODULE_CATALOG, RESEARCH_FIELDS
 from .models import ALLOWED_EVIDENCE_EXTENSIONS, Audit, AuditModule, AuditVersion, Evidence, Finding
 
@@ -107,16 +107,28 @@ class AuditModuleSerializer(serializers.ModelSerializer):
         fields = [
             "id", "key", "title", "category", "required", "status", "evidence_note",
             "assessment_score", "assessment_notes", "benchmark_notes", "not_covered", "not_covered_reason",
-            "checks", "check_labels", "score", "evidence_count", "position",
+            "checks", "check_labels", "score", "score_manual", "urgency", "evidence_count", "position",
         ]
         read_only_fields = ["id", "key", "title", "category", "required", "position"]
 
     def get_check_labels(self, obj):
-        return labels_for(obj.key)
+        return labels_for(obj.key)  # the starting checks, for "Reset to default checks"
 
     def get_score(self, obj):
-        """The score shown everywhere: from the 5 checks (capped at 69 with an open High/Critical finding) or typed in."""
-        return effective_score(obj.key, obj.assessment_score, obj.checks, obj.findings.all(), obj.not_covered)
+        """The score shown everywhere: suggested from the checks or typed in, capped at 69 with an open High/Critical finding."""
+        return effective_score(obj.key, obj.assessment_score, obj.checks, obj.findings.all(), obj.not_covered, obj.score_manual)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        # always a list; an area nobody has scored yet starts with its 5 default checks
+        data["checks"] = as_list(instance.key, instance.checks) or ([] if instance.not_covered else default_checks(instance.key))
+        return data
+
+    def validate_urgency(self, value):
+        value = (value or "").strip().lower()
+        if value not in URGENCY_CHOICES:
+            raise serializers.ValidationError("Most urgent must be Critical, High, Medium, Low or None.")
+        return value
 
     def validate_assessment_score(self, value):
         if value is not None and not 0 <= value <= 100:
@@ -130,10 +142,13 @@ class AuditModuleSerializer(serializers.ModelSerializer):
                 attrs["checks"] = clean_checks(key, attrs["checks"])
             except ValueError as error:
                 raise serializers.ValidationError({"checks": str(error)}) from error
-        checks = attrs.get("checks", getattr(self.instance, "checks", None) or {})
-        total = checks_total(key, checks)
-        if total is not None:
-            attrs["assessment_score"] = total  # all 5 checks ticked: the score is calculated, not typed
+        # A typed score is kept as the auditor's own number; clearing it goes back to the suggested score.
+        if "assessment_score" in attrs and "score_manual" not in attrs:
+            attrs["score_manual"] = attrs["assessment_score"] is not None
+        manual = attrs.get("score_manual", getattr(self.instance, "score_manual", False))
+        if not manual and ("checks" in attrs or "score_manual" in attrs):
+            # not typed: the stored score is the one suggested by the checks (None until every check is ticked)
+            attrs["assessment_score"] = suggested_score(key, attrs.get("checks", getattr(self.instance, "checks", None)))
         not_covered = attrs.get("not_covered", getattr(self.instance, "not_covered", False))
         if not_covered:
             reason = str(attrs.get("not_covered_reason", getattr(self.instance, "not_covered_reason", "")) or "").strip()
@@ -141,7 +156,8 @@ class AuditModuleSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"not_covered_reason": "Add a one-line reason why this area was not covered."})
             attrs["not_covered_reason"] = reason
             attrs["assessment_score"] = None  # an area that wasn't covered has no score
-            attrs["checks"] = {}
+            attrs["score_manual"] = False
+            attrs["checks"] = []
         status = attrs.get("status", getattr(self.instance, "status", None))
         if status == AuditModule.Status.COMPLETE:
             evidence = self.instance.evidence if self.instance is not None else None
@@ -164,7 +180,7 @@ class EvidenceSerializer(serializers.ModelSerializer):
     class Meta:
         model = Evidence
         fields = [
-            "id", "audit", "module", "label", "source_url", "notes", "added_by", "created_at",
+            "id", "audit", "module", "finding", "label", "source_url", "notes", "added_by", "created_at",
             "attachment", "attachment_name", "attachment_size", "has_attachment",
         ]
         read_only_fields = ["id", "added_by", "created_at", "attachment_name", "attachment_size", "has_attachment"]
@@ -191,6 +207,14 @@ class EvidenceSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"audit": "You do not have access to this audit."})
         if module and audit and module.audit_id != audit.id:
             raise serializers.ValidationError({"module": "Evidence and module must belong to the same audit."})
+        finding = attrs.get("finding", getattr(self.instance, "finding", None))
+        if finding is not None:
+            # an image for one finding: shown right under that finding in the report
+            if finding.audit_id != getattr(audit, "id", None) or (module and finding.module_id != module.id):
+                raise serializers.ValidationError({"finding": "The finding must belong to the same audit and area."})
+            image = attrs.get("attachment", getattr(self.instance, "attachment", None))
+            if not image or os.path.splitext(image.name)[1].lower() not in (".png", ".jpg", ".jpeg"):
+                raise serializers.ValidationError({"attachment": "Add a PNG or JPG image for this finding."})
         label = attrs.get("label", getattr(self.instance, "label", ""))
         source_url = attrs.get("source_url", getattr(self.instance, "source_url", ""))
         notes = attrs.get("notes", getattr(self.instance, "notes", ""))
@@ -261,7 +285,7 @@ class AuditSerializer(serializers.ModelSerializer):
     class Meta:
         model = Audit
         fields = [
-            "id", "client", "type", "goal", "contact_email", "website_url", "industry",
+            "id", "client", "type", "report_title", "report_description", "goal", "contact_email", "website_url", "industry",
             "audit_category", "team_assignments", "client_assets", "roadmap_data", "scope_data", "research_data",
             "quality_checks", "delivery_data", "commercial_data", "status", "owner", "date",
             "approved_at", "approved_by_name",

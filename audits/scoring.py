@@ -1,10 +1,10 @@
-"""Area scoring agreed with the marketing team (Sanchita Kumari, Dec 2026).
+"""Area scoring agreed with the marketing team (Sanchita Kumari, Dec 2026; updated for v3.5).
 
-Each area has 5 checks. Each check is Pass (20), Partly (10) or Fail (0), so the 5 checks add up to a score out of 100.
-There is no extra deduction for findings (a finding usually comes from a failed check, so it has already lost its points).
-One rule on top: an area with an open High or Critical finding can't score above 69, so it can't show as "Good".
-
-Audits scored before this existed keep their typed-in score until all 5 checks are ticked.
+Each area has a list of score checks. Every area starts with the 5 checks below, and the auditor can edit,
+remove or add checks. Each check is Pass, Partly or Fail.
+Suggested score = average of the checks (Pass 100, Partly 50, Fail 0), shown once every check is ticked.
+The auditor can type a different score; the typed score is then used.
+One rule on top of both: an area with an open High or Critical finding can't score above 69, so it can't show as "Good".
 """
 
 AREA_CHECKS = {
@@ -66,43 +66,70 @@ AREA_CHECKS = {
     ),
 }
 
-CHECK_POINTS = {"pass": 20, "partly": 10, "fail": 0}
+CHECK_POINTS = {"pass": 100, "partly": 50, "fail": 0}  # per check, averaged over the area's checks
 CHECK_LABELS = {"pass": "Pass", "partly": "Partly", "fail": "Fail"}
 SCORE_CAP = 69
 CAP_PRIORITIES = {"critical", "high"}
 OPEN_STATUSES = {"open", "planned"}  # "done" findings no longer count
+MAX_CHECKS = 15
+URGENCY_CHOICES = {"", "none", "critical", "high", "medium", "low"}  # "" = automatic, "none" = show a dash
 
 
 def labels_for(key):
     return list(AREA_CHECKS.get(key, ()))
 
 
+def default_checks(key):
+    """The starting checks of an area, none ticked yet."""
+    return [{"label": label, "result": ""} for label in labels_for(key)]
+
+
+def as_list(key, checks):
+    """Checks as a list of {label, result}. Old audits stored {"1": "pass", ...} against the fixed labels."""
+    if isinstance(checks, dict):
+        return [{"label": label, "result": checks.get(str(index), "")} for index, label in enumerate(labels_for(key), start=1)] if checks else []
+    return [item for item in checks or [] if isinstance(item, dict)]
+
+
 def clean_checks(key, value):
-    """{"1": "pass", ...} with only valid check numbers and results. Raises ValueError on bad input."""
+    """A list of {label, result}. Raises ValueError on bad input."""
     if value in (None, ""):
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError("Checks must be an object.")
-    count = len(AREA_CHECKS.get(key, ()))
-    clean = {}
-    for number, result in value.items():
-        if result in (None, ""):
-            continue
-        if str(number) not in {str(index) for index in range(1, count + 1)}:
-            raise ValueError(f"This area has {count} checks.")
-        if result not in CHECK_POINTS:
+        return []
+    if isinstance(value, dict):
+        value = as_list(key, value)
+    if not isinstance(value, list):
+        raise ValueError("Checks must be a list.")
+    if len(value) > MAX_CHECKS:
+        raise ValueError(f"An area can have up to {MAX_CHECKS} checks.")
+    clean = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("Each check needs a label and a result.")
+        label = str(item.get("label") or "").strip()
+        result = item.get("result") or ""
+        if not label:
+            raise ValueError("Each check needs a label.")
+        if len(label) > 160:
+            raise ValueError("Check labels can be up to 160 characters.")
+        if result not in CHECK_POINTS and result != "":
             raise ValueError("Each check must be Pass, Partly or Fail.")
-        clean[str(number)] = result
+        clean.append({"label": label, "result": result})
     return clean
 
 
-def checks_total(key, checks):
-    """Score from the checks, or None until every check of the area is ticked."""
-    count = len(AREA_CHECKS.get(key, ()))
-    checks = checks or {}
-    if not count or any(str(index) not in checks for index in range(1, count + 1)):
+def suggested_score(key, checks):
+    """Score from the checks, or None until every check is ticked."""
+    checks = as_list(key, checks)
+    if not checks or any(item.get("result") not in CHECK_POINTS for item in checks):
         return None
-    return sum(CHECK_POINTS[checks[str(index)]] for index in range(1, count + 1))
+    return round(sum(CHECK_POINTS[item["result"]] for item in checks) / len(checks))
+
+
+def check_points(key, checks):
+    """Points each check adds to the suggested score (100 / number of checks for a Pass)."""
+    checks = as_list(key, checks)
+    share = 100 / len(checks) if checks else 0
+    return [None if item.get("result") not in CHECK_POINTS else round(CHECK_POINTS[item["result"]] * share / 100, 1) for item in checks]
 
 
 def has_cap_finding(findings):
@@ -115,14 +142,19 @@ def has_cap_finding(findings):
     return False
 
 
-def effective_score(key, typed_score, checks, findings, not_covered=False):
-    """The score the app and the reports show, and how it was worked out."""
+def effective_score(key, typed_score, checks, findings, not_covered=False, manual=False):
+    """The score the app and the reports show, and how it was worked out.
+
+    source: "typed" (the auditor's number) or "checks" (the suggested score). The 69 cap applies to both.
+    """
     if not_covered:
-        return {"score": None, "base": None, "source": None, "capped": False, "cap_finding": False}
-    cap_finding = has_cap_finding(findings)  # lets the app show the cap while checks are being ticked
-    base = checks_total(key, checks)
-    if base is None:
-        # typed-in score (audits from before the checks) -- shown as entered
-        return {"score": typed_score, "base": typed_score, "source": "typed" if typed_score is not None else None, "capped": False, "cap_finding": cap_finding}
-    capped = base > SCORE_CAP and cap_finding
-    return {"score": SCORE_CAP if capped else base, "base": base, "source": "checks", "capped": capped, "cap_finding": cap_finding}
+        return {"score": None, "base": None, "source": None, "capped": False, "cap_finding": False, "suggested": None}
+    cap_finding = has_cap_finding(findings)
+    suggested = suggested_score(key, checks)
+    if (manual or suggested is None) and typed_score is not None:
+        base, source = typed_score, "typed"
+    else:
+        base, source = suggested, ("checks" if suggested is not None else None)
+    capped = base is not None and base > SCORE_CAP and cap_finding
+    return {"score": SCORE_CAP if capped else base, "base": base, "source": source, "capped": capped,
+            "cap_finding": cap_finding, "suggested": suggested}

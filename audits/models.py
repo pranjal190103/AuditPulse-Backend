@@ -26,6 +26,9 @@ class Audit(models.Model):
 
     client = models.CharField(max_length=180)
     audit_type = models.CharField(max_length=80, default="Digital growth audit")
+    # Main heading of the report and an optional line under it. Empty title = use the audit type.
+    report_title = models.CharField(max_length=160, blank=True)
+    report_description = models.CharField(max_length=300, blank=True)
     goal = models.TextField(blank=True)
     contact_email = models.EmailField(blank=True, default="")
     website_url = models.URLField(max_length=1000, blank=True, default="")
@@ -94,6 +97,10 @@ class AuditModule(models.Model):
     not_covered_reason = models.CharField(max_length=240, blank=True)
     # Pass / Partly / Fail for each of the area's 5 checks: {"1": "pass", "2": "partly", ...} (see scoring.py)
     checks = models.JSONField(default=dict, blank=True)
+    # True when the auditor typed the score; False = the score follows the checks (see scoring.py)
+    score_manual = models.BooleanField(default=False)
+    # "Most urgent" in the scorecard: "" = worked out from the findings, "none" = show a dash, or a priority
+    urgency = models.CharField(max_length=10, blank=True)
     position = models.PositiveSmallIntegerField(default=0)
 
     class Meta:
@@ -109,6 +116,8 @@ class AuditModule(models.Model):
 class Evidence(models.Model):
     audit = models.ForeignKey(Audit, on_delete=models.CASCADE, related_name="evidence")
     module = models.ForeignKey(AuditModule, on_delete=models.CASCADE, related_name="evidence")
+    # Set when the image belongs to one finding: it is shown right under that finding in the report
+    finding = models.ForeignKey("Finding", null=True, blank=True, on_delete=models.CASCADE, related_name="images")
     label = models.CharField(max_length=180)
     source_url = models.URLField(max_length=1000, blank=True)
     notes = models.TextField(blank=True)
