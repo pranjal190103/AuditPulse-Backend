@@ -282,13 +282,19 @@ def finding_card(st, finding, width, number=None, min_height=0):
     return KeepTogether([table])
 
 
-def info_box(title, items, numbered=False, padding=18, limit=300):
+INFO_CARD = {"bg": INFO_LIGHT, "border": HexColor("#b9c3ee"), "radius": 16}
+
+
+def info_content(title, items, numbered=False, limit=300):
     head = Paragraph(title, style("infoh", "SemiBold", 13, 17, color=INFO_HOVER, spaceAfter=6))
     line_style = style("infoli", size=11, leading=15.5, color=INK, spaceAfter=3)
     # plain text (no bullets) unless the box is a numbered list
-    lines = [Paragraph(f"{index}. {esc(item, limit)}" if numbered else esc(item, limit), line_style)
-             for index, item in enumerate(items, start=1)]
-    return card([[[head] + lines]], bg=INFO_LIGHT, border=HexColor("#b9c3ee"), radius=16, padding=padding)
+    return [head] + [Paragraph(f"{index}. {esc(item, limit)}" if numbered else esc(item, limit), line_style)
+                     for index, item in enumerate(items, start=1)]
+
+
+def info_box(title, items, numbered=False, padding=18, limit=300):
+    return card([[info_content(title, items, numbered, limit)]], padding=padding, **INFO_CARD)
 
 
 class EvidenceShot(Flowable):
@@ -651,7 +657,8 @@ def build_pdf(report):
     audit_type = report["audit_type"]
     not_scored = ("Not scored", BORDER, INK)
 
-    # 1. Top opportunities + what it means
+    # 1. Top opportunities (1 to 3 boxes, one row) + Business Objective (+ the optional summary)
+    page2_start = len(story)
     opportunities = report["opportunities"]
     if opportunities:
         names = [item["title"] for item in opportunities]
@@ -671,19 +678,28 @@ def build_pdf(report):
         story.append(equal_cards(cells + [None] * (3 - len(cells)), 14, padding=16, radius=18))
     else:
         story += section_head(st, audit_type, "Overview", report["goal"] or "No findings have been recorded for this audit yet.")
-    # Business Objective always shows; the optional summary is added below it, not instead of it
+    # Business Objective always shows; the optional summary goes under it (both full width), not instead of it.
     if opportunities and report["goal"]:
         story += [Spacer(1, 18), info_box("Business Objective", [report["goal"]], limit=1200)]
-    if report["summary"]:
-        story += [Spacer(1, 14), info_box("What Does This Mean?", [report["summary"]], limit=1200)]
+    summary_box = info_box("What Does This Mean?", [report["summary"]], limit=1200) if report["summary"] else None
+    if summary_box is not None:
+        # On this page if it fits; otherwise at the top of the Scope page, so no page is left almost empty
+        used = sum(flow.wrap(CONTENT_W, BODY_H)[1] + flow.getSpaceBefore() + flow.getSpaceAfter() for flow in story[page2_start:])
+        if used + 14 + summary_box.wrap(CONTENT_W, BODY_H)[1] <= BODY_H - 24:
+            story += [Spacer(1, 14), summary_box]
+            summary_box = None
 
-    # 2. Scope & Method + scoring key
+    # 2. Scope & Method + scoring key (after the summary, when the summary didn't fit on page 2)
     story.append(PageBreak())
+    compact = summary_box is not None  # sharing the page with the summary: a slightly tighter layout so both fit
+    if compact:
+        story += [summary_box, Spacer(1, 14)]
     scope = report["scope"]
-    story += section_head(st, f"{audit_type} / Scope & Method", "Scope & Method", "What this audit looked at, the data it used and how areas are scored.")
+    scope_head = section_head(st, f"{audit_type} / Scope & Method", "Scope & Method",
+                              None if compact else "What this audit looked at, the data it used and how areas are scored.")
     missing = '<font color="#b81414">Not provided</font>'
     label_style = style("scl", "SemiBold", 9.5, 12, color=TEAL, spaceAfter=3)
-    value_style = style("scv", "Medium", 11.5, 15.5, color=INK, spaceAfter=12)
+    value_style = style("scv", "Medium", 11.5, 15.5, color=INK, spaceAfter=8 if compact else 12)
     left = [Paragraph("TARGET MARKETS", label_style), Paragraph(esc(scope["markets"], 300) or missing, value_style),
             Paragraph("DATA SOURCES & TOOLS", label_style), Paragraph(esc(", ".join(scope["tools"]), 400) or missing, value_style),
             Paragraph("DATE RANGE ANALYSED", label_style), Paragraph(esc(scope["date_range"]) or missing, value_style),
@@ -705,7 +721,8 @@ def build_pdf(report):
                bg=INFO_LIGHT, border=HexColor("#b9c3ee"), padding=18, radius=16)
     columns = Table([[left, key]], colWidths=[CONTENT_W * 0.56, CONTENT_W * 0.44])
     columns.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (0, 0), 24), ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
-    story.append(columns)
+    # the Scope heading never stays behind alone; "How Areas Are Scored" is never split
+    story.append(KeepTogether(scope_head + [columns]))
 
     # 3. One section per area: notes, benchmark, score checks, screenshots, findings (each with its own images), competitors
     note_style = style("areanote", "Regular", 12, 17, color=MUTED, spaceAfter=10)
