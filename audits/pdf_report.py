@@ -671,10 +671,11 @@ def build_pdf(report):
         story.append(equal_cards(cells + [None] * (3 - len(cells)), 14, padding=16, radius=18))
     else:
         story += section_head(st, audit_type, "Overview", report["goal"] or "No findings have been recorded for this audit yet.")
-    if report["summary"]:
-        story += [Spacer(1, 18), info_box("What Does This Mean?", [report["summary"]], limit=1200)]
-    elif opportunities and report["goal"]:
+    # Business Objective always shows; the optional summary is added below it, not instead of it
+    if opportunities and report["goal"]:
         story += [Spacer(1, 18), info_box("Business Objective", [report["goal"]], limit=1200)]
+    if report["summary"]:
+        story += [Spacer(1, 14), info_box("What Does This Mean?", [report["summary"]], limit=1200)]
 
     # 2. Scope & Method + scoring key
     story.append(PageBreak())
@@ -713,14 +714,18 @@ def build_pdf(report):
         story += [PageBreak()] if number == 1 else [CondPageBreak(BODY_H * 0.4), Spacer(1, 24)]
         pill = score_pill(area["score"])
         pill = (f"{area['score']}/100 · {pill[0]}",) + pill[1:] if pill else not_scored
-        story += section_head(st, f"{audit_type} / Area {number:02d}", area["title"], None, pill=pill)
+        top = section_head(st, f"{audit_type} / Area {number:02d}", area["title"], None, pill=pill)
         images = area["images"][:MAX_IMAGES_PER_AREA]
         if area["notes"]:
-            story.append(Paragraph(esc(area["notes"], 3000), note_style))
+            top.append(Paragraph(esc(area["notes"], 3000), note_style))
         if area["benchmark"]:
-            story += [info_box("Benchmark", [area["benchmark"]], limit=1500, padding=14), Spacer(1, 10)]
+            top += [info_box("Benchmark", [area["benchmark"]], limit=1500, padding=14), Spacer(1, 10)]
         if area["checks"]:
-            story += [checks_table(area), Spacer(1, 14)]
+            top += [checks_table(area), Spacer(1, 14)]
+        # the area heading stays on the same page as its benchmark and score table (if they fit on one page)
+        top = [part for flow in top for part in (flow._content if isinstance(flow, KeepTogether) else [flow])]  # no nested blocks
+        top_h = sum(flow.wrap(CONTENT_W, BODY_H)[1] for flow in top)
+        story += [KeepTogether(top)] if top_h < BODY_H - 40 else top
         if images:
             heading = Paragraph("Evidence", style("evh", "SemiBold", 15, 20, spaceAfter=8))
             shots = [EvidenceShot(image, CONTENT_W, BODY_H - 40) for image in images]
@@ -856,8 +861,12 @@ def build_pdf(report):
                                            ("TOPPADDING", (0, 0), (-1, -1), 8), ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
                                            ("LEFTPADDING", (0, 0), (-1, -1), 16), ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
                                            ("ROUNDEDCORNERS", [12, 12, 12, 12]), ("BACKGROUND", (0, 0), (-1, 0), HexColor("#f6f7f7"))]))
-                # short phases stay in one piece; long ones may continue on the next page (header row repeats)
-                story += ([KeepTogether([head, table])] if len(group["items"]) <= 6 else [head, table]) + [Spacer(1, 14)]
+                # The phase flows straight on from what is above it and may continue on the next page (the header
+                # row repeats). Only the phase title, the header row and the first action are kept together, so a
+                # title is never left alone and no page is left half empty.
+                table.wrap(CONTENT_W, BODY_H)
+                needed = head.wrap(CONTENT_W, BODY_H)[1] + sum(table._rowHeights[:2]) + 6
+                story += [CondPageBreak(needed), head, table, Spacer(1, 14)]
             else:
                 story += [head, Paragraph("No actions planned for this phase yet.", style("re", "Medium", 11, color=SUBTLE, spaceAfter=14))]
         if report["kpis"]:
